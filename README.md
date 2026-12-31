@@ -8,6 +8,10 @@ A custom animated model, running in the real game.*
 Browse, search, preview and export everything in Battlefield 2042's archives.
 The window only reads the game folder; overlays are written only to its `Mods` folder.
 
+Download it for Windows or Linux from the
+[releases page](https://github.com/PhialsBasement/bf2042-explorer/releases) or
+[Nexus Mods](https://www.nexusmods.com/battlefield2042/mods/11), or build it:
+
     cargo run --release
     cargo run --release -- charlie_body_01      # open with a search
 
@@ -28,8 +32,8 @@ so they show only by id (8 or more hex digits) or by picking the `chunk` kind.
 
 ## Needs
 
-- Rust, from https://rustup.rs
-- For sounds, `vgmstream-cli` in a folder named `bin` here, from
+- To build it: Rust, from https://rustup.rs
+- For sounds, `vgmstream-cli` in a folder named `bin` next to the program or here, from
   https://github.com/vgmstream/vgmstream/releases
 - The startup files are encrypted. Their key is found by itself: `dinput8.dll` saves it to
   the game's folder the first time the game runs with `BF2042_MODS=1`, and an unwrapped
