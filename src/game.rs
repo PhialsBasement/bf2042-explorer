@@ -61,8 +61,32 @@ pub fn is_running() -> bool {
     rows.flatten().any(|row| {
         let line = std::fs::read(row.path().join("cmdline")).unwrap_or_default();
         // the program itself, not a shell or launcher that mentions it
-        let program = line.split(|&b| b == 0).next().unwrap_or_default().to_ascii_lowercase();
-        let name = program.rsplit(|&b| b == b'\\' || b == b'/').next().unwrap_or_default();
-        name.ends_with(b".exe") && (name.starts_with(b"bf2042") || name.starts_with(b"eaanticheat.gameservicelauncher"))
+        is_game(&line.split(|&b| b == 0).next().unwrap_or_default().to_ascii_lowercase())
     })
+}
+
+/// Whether a lower case program path is the game's. Under Wine this tool's
+/// own programs, bf2042-*.exe, are listed too.
+fn is_game(program: &[u8]) -> bool {
+    let name = program.rsplit(|&b| b == b'\\' || b == b'/').next().unwrap_or_default();
+    let ours = name.starts_with(b"bf2042-");
+    let games = name.starts_with(b"bf2042") || name.starts_with(b"eaanticheat.gameservicelauncher");
+    name.ends_with(b".exe") && games && !ours
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_game;
+
+    #[test]
+    fn the_games_programs_count_as_the_game() {
+        assert!(is_game(br"z:\games\battlefield 2042\bf2042.exe"));
+        assert!(is_game(br"z:\games\battlefield 2042\eaanticheat.gameservicelauncher.exe"));
+    }
+
+    #[test]
+    fn our_own_programs_do_not() {
+        assert!(!is_game(br"z:\tools\bf2042-overlays.exe"));
+        assert!(!is_game(br"z:\tools\bf2042-explorer.exe"));
+    }
 }
