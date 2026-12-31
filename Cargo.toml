@@ -12,7 +12,6 @@ bcdec_rs = "0.2"
 bytemuck = { version = "1", features = ["derive"] }
 cbc = { version = "0.1", features = ["alloc"] }
 dirs = "6"
-eframe = "0.31"
 egui_extras = "0.31"
 glam = "0.29"
 gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
@@ -26,6 +25,13 @@ rodio = { version = "0.20", default-features = false, features = ["wav"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+
+[target.'cfg(not(windows))'.dependencies]
+eframe = "0.31"
+
+# without screen reader support: under Wine its calls crash the first draw
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 
 [profile.release]
 debug = 1
