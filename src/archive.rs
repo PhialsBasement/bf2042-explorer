@@ -1,9 +1,9 @@
 //! The game's archives: tables (.toc), bundles and data files (.cas).
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,14 @@ pub struct Archive {
     pub root: PathBuf,
     folders: HashMap<u32, String>,
     with_mods: bool,
+    /// Archives stay open: opening or measuring one for every file inside is
+    /// very slow through Wine.
+    opened: Mutex<HashMap<u32, Arc<Cas>>>,
+}
+
+struct Cas {
+    file: File,
+    size: u64,
 }
 
 impl Archive {
@@ -52,7 +60,7 @@ impl Archive {
                 folders.insert(index as u32, folder.to_owned());
             }
         }
-        Ok(Archive { root: root.to_owned(), folders, with_mods: false })
+        Ok(Archive { root: root.to_owned(), folders, with_mods: false, opened: Mutex::default() })
     }
 
     /// See the game the way it sees itself with overlays on.
@@ -101,22 +109,48 @@ impl Archive {
         Ok(Path::new(part).join(folder).join(format!("cas_{:02}.cas", cas & 0xff)))
     }
 
-    pub fn read_packed(&self, at: Location) -> Result<Vec<u8>> {
-        let path = self.pick(&self.cas_inside(at.cas)?);
-        let mut file = File::open(&path).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
-        let size = file.metadata()?.len();
-        if at.offset as u64 + at.size as u64 > size {
-            return Err(Error::new(format!("{} is too short", path.display())));
+    fn cas(&self, cas: u32) -> Result<Arc<Cas>> {
+        let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(known) = opened.get(&cas) {
+            return Ok(known.clone());
         }
-        file.seek(SeekFrom::Start(at.offset as u64))?;
+        let path = self.pick(&self.cas_inside(cas)?);
+        let file = File::open(&path).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
+        let size = file.metadata()?.len();
+        Ok(opened.entry(cas).or_insert(Arc::new(Cas { file, size })).clone())
+    }
+
+    pub fn read_packed(&self, at: Location) -> Result<Vec<u8>> {
+        let cas = self.cas(at.cas)?;
+        if at.offset as u64 + at.size as u64 > cas.size {
+            return Err(Error::new(format!("{} is too short", self.cas_inside(at.cas)?.display())));
+        }
         let mut out = vec![0; at.size as usize];
-        file.read_exact(&mut out)?;
+        read_exact_at(&cas.file, &mut out, at.offset as u64)?;
         Ok(out)
     }
 
     pub fn read(&self, at: Location) -> Result<Vec<u8>> {
         inflate(&self.read_packed(at)?)
     }
+}
+
+/// Read from a place in a file that other threads are reading too.
+#[cfg(unix)]
+fn read_exact_at(file: &File, out: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, out, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, out: &mut [u8], offset: u64) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < out.len() {
+        match std::os::windows::fs::FileExt::seek_read(file, &mut out[done..], offset + done as u64)? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            count => done += count,
+        }
+    }
+    Ok(())
 }
 
 fn find_tables(folder: &Path, out: &mut Vec<PathBuf>) {
