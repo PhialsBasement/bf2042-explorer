@@ -1,0 +1,95 @@
+# BF2042 Explorer
+
+![Tung Tung Tung Sahur, crouched in a warehouse, aiming a shotgun](docs/sahur.jpg)
+
+*RYAD F. Komarova, Russian Naval Infantry, moments after winning the gunfight.
+A custom animated model, running in the real game.*
+
+Browse, search, preview and export everything in Battlefield 2042's archives.
+The window only reads the game folder; overlays are written only to its `Mods` folder.
+
+    cargo run --release
+    cargo run --release -- charlie_body_01      # open with a search
+
+The first start indexes the whole game (about 30 seconds). After that it opens
+at once, and indexes again only when the game changes.
+
+| File | Preview | Export |
+| --- | --- | --- |
+| Texture | picture, slices, alpha | PNG and DDS |
+| Mesh | 3D, levels of detail, sections, wireframe | GLB (no skeleton yet) |
+| Sound | clips with a player | WAV |
+| EBX data | values with real names, clickable references | text |
+| `initfs` startup files | text | as they are |
+| Anything else | bytes | raw |
+
+Search matches every word against paths and types. Data chunks have no names,
+so they show only by id (8 or more hex digits) or by picking the `chunk` kind.
+
+## Needs
+
+- Rust, from https://rustup.rs
+- For sounds, `vgmstream-cli` in a folder named `bin` here, from
+  https://github.com/vgmstream/vgmstream/releases
+- The startup files are encrypted. Their key is found by itself: `dinput8.dll` saves it to
+  the game's folder the first time the game runs with `BF2042_MODS=1`, and an unwrapped
+  game program works too. Until then everything else opens and only `initfs` is missing.
+- The game is found through Steam. Set `BF2042_DIR` to use another copy.
+
+## Mods
+
+Put each mod in a folder of its own in the game's `Overlays` folder, then run
+
+    cargo run --release --bin bf2042-overlays
+
+and restart the game. This is two mods at once, new soldiers and a repainted map:
+
+![Tung Tung Tung Sahur fallen on the gravel of Exposure, among hot pink grass](docs/vice-city.jpg)
+
+Name files the way the explorer exports them:
+
+    Overlays/vice-city/common/artassets/.../t_rdg_grass_01_cs.png
+
+| File | Does |
+| --- | --- |
+| `<path>.png` | repaints a texture, from a picture of any size |
+| `<path>.<kind>`, such as `.mesh` or `.ebx` | replaces the file's raw bytes |
+| `chunks/<2 digits>/<id>.chunk` | replaces a data chunk |
+
+Mods stack in the order of their names. When two change the same file the last one
+wins, and the command says so. Start a folder's name with `_` to turn a mod off. With
+none left, the command puts the game back to normal. Close the game before running it.
+
+The originals are never changed. `src/stack.rs` gathers the mods and `src/overlay.rs`
+writes these to the game's `Mods` folder:
+
+- new archives with the new data, uncompressed;
+- copies of the tables that name those files, pointing at them;
+- a copy of `cas.digest`, the game's list of archives, with the new ones on it.
+
+`dinput8.dll` from [Preservation_2042](https://github.com/PhialsBasement/Preservation_2042) serves them with `BF2042_MODS=1`, and has the game
+accept tables whose signature no longer matches.
+
+Models come in as rigged `.glb` files (`src/model.rs`), are posed onto the game's
+skeleton by bone name (`src/skeleton.rs`) and written into an existing mesh
+(`src/mesh_write.rs`). They may only use bones the replaced mesh used. Two examples
+make the mods above:
+
+    cargo run --release --example pink_grass
+    cargo run --release --example sahur
+
+Models, data files and chunks can be of any size, up to 256 MB each. A PNG is fitted to
+the size of the texture it replaces, and works for BC3 and BC7 textures with one slice.
+
+## Checks
+
+    cargo test --release                      # skips game checks if not installed
+    cargo run --release --example sweep       # decode a large share of the game
+
+Limits: bounded to what is installed, so voice clips of other languages are
+missing. Animations, physics, shaders, fonts and SVG images show as bytes.
+
+## Licence
+
+AGPL-3.0. No files of the game are included: everything is read from your own copy.
+`data/Kingston.json` lists the names and layouts of the game's data types.

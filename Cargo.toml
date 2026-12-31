@@ -1,0 +1,35 @@
+[package]
+name = "bf2042-explorer"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+repository = "https://github.com/PhialsBasement/bf2042-explorer"
+description = "Browse, search, preview and export Battlefield 2042's files"
+
+[dependencies]
+aes = "0.8"
+bcdec_rs = "0.2"
+bytemuck = { version = "1", features = ["derive"] }
+cbc = { version = "0.1", features = ["alloc"] }
+dirs = "6"
+eframe = "0.31"
+egui_extras = "0.31"
+glam = "0.29"
+gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
+half = "2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+oozextract = "0.5.8"
+postcard = { version = "1", features = ["use-std"] }
+rayon = "1"
+rfd = "0.15"
+rodio = { version = "0.20", default-features = false, features = ["wav"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[profile.release]
+debug = 1
+
+# the decoders are far too slow unoptimised
+[profile.dev.package."*"]
+opt-level = 3
