@@ -59,3 +59,16 @@ pub fn from_hex(text: &str) -> Option<Vec<u8>> {
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
         .collect()
 }
+
+/// Replace bytes with as many others, wherever they are; returns how often.
+pub fn replace(data: &mut [u8], old: &[u8], new: &[u8]) -> usize {
+    assert_eq!(old.len(), new.len(), "the size must stay the same");
+    let found: Vec<usize> = data.windows(old.len()).enumerate().filter(|(_, w)| *w == old).map(|(i, _)| i).collect();
+    found.iter().for_each(|&i| data[i..i + new.len()].copy_from_slice(new));
+    found.len()
+}
+
+/// The hash the game knows an asset's name by.
+pub fn name_hash(name: &str) -> u32 {
+    name.to_lowercase().bytes().fold(5381, |hash: u32, b| hash.wrapping_mul(33) ^ b as u32)
+}

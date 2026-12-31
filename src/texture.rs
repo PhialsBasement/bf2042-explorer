@@ -9,6 +9,9 @@ use crate::{bc7, bytes, Error, Result};
 const FORMAT_AT: usize = 12;
 const MIP_LIMIT: usize = 15;
 const HEADER_SIZE: usize = 116;
+const FILE_SIZE: usize = 144;
+/// The name of the group that sets its quality has this much room.
+const GROUP_SIZE: usize = 16;
 const KIND_3D: u32 = 2;
 /// Anything larger is a damaged header.
 const SIDE_LIMIT: usize = 16384;
@@ -105,6 +108,58 @@ impl Texture {
         let data = store
             .chunk(&texture.chunk)?
             .ok_or_else(|| Error::new("this texture's pixels are not installed"))?;
+        Ok((texture, data))
+    }
+
+    /// The file of a new texture, all of whose pixels are in one chunk of its
+    /// bundle.
+    pub fn header(&self, path: &str, group: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let start = |mip: usize| self.mips.iter().take(mip).sum::<usize>();
+        // where the second and third mip start, once stored
+        for mip in [1, 2] {
+            let at = if self.mips.len() > mip { crate::overlay::stored_start(start(mip)) } else { 0 };
+            out.extend((at as u32).to_le_bytes());
+        }
+        for word in [self.kind, self.format.0, 0] {
+            out.extend(word.to_le_bytes());
+        }
+        for side in [1, self.width, self.height, 1, self.slices] {
+            out.extend((side as u16).to_le_bytes());
+        }
+        out.extend([self.mips.len() as u8, 0]);
+        out.extend([0; 4]);
+        out.extend(self.chunk);
+        out.extend((0..MIP_LIMIT).flat_map(|i| (self.mips.get(i).copied().unwrap_or(0) as u32).to_le_bytes()));
+        out.extend((start(self.mips.len()) as u32).to_le_bytes());
+        out.extend(crate::bytes::name_hash(path).to_le_bytes());
+        let mut name = group.as_bytes()[..group.len().min(GROUP_SIZE - 1)].to_vec();
+        name.resize(GROUP_SIZE, 0);
+        out.extend(name);
+        out.resize(FILE_SIZE, 0);
+        out
+    }
+
+    /// A new texture with this picture: its description and its pixels.
+    pub fn new(image: &RgbaImage, is_colour: bool, chunk: Guid) -> Result<(Texture, Vec<u8>)> {
+        let number = if is_colour { 67 } else { 66 };
+        let format = *FORMATS.iter().find(|f| f.0 == number).ok_or_else(|| Error::new("no such format"))?;
+        let (width, height) = (image.width().next_power_of_two(), image.height().next_power_of_two());
+        if width as usize > SIDE_LIMIT || height as usize > SIDE_LIMIT {
+            return Err(Error::new("the picture is too large"));
+        }
+        let mut now = resized(image, width, height);
+        let (mut mips, mut data) = (Vec::new(), Vec::new());
+        loop {
+            let mip = bc7::encode(&now);
+            mips.push(mip.len());
+            data.extend(mip);
+            if now.width() == 1 && now.height() == 1 {
+                break;
+            }
+            now = resized(&now, (now.width() / 2).max(1), (now.height() / 2).max(1));
+        }
+        let texture = Texture { kind: 0, format, width: width as usize, height: height as usize, slices: 1, mips, chunk };
         Ok((texture, data))
     }
 

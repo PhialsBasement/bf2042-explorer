@@ -45,6 +45,10 @@ pub struct Field {
 }
 
 impl Type {
+    pub fn guid(&self) -> Option<Guid> {
+        bytes::from_hex(&self.guid)?.try_into().ok()
+    }
+
     pub fn is_struct(&self) -> bool {
         self.flags == ["Struct"]
     }

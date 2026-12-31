@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use crate::archive::{Archive, Bundle, Guid, Location, Toc, SIGNATURE_SIZE};
+use crate::bundle_list::{BundleList, Resource};
 use crate::{bytes, Error, Result};
 
 /// Every map can read this install chunk.
@@ -21,6 +22,8 @@ const ARCHIVE_LIMIT: u32 = 255;
 const ARCHIVE_LIST: &str = "cas.digest";
 const LIST_VERSION: u32 = 1;
 const LIST_SIZE: usize = 4 + 4 * (ARCHIVE_LIMIT as usize + 1);
+/// Every bundle's name starts with this.
+const PLATFORM: &str = "win32/";
 const BLOCK_SIZE: usize = 0x1_0000;
 const BLOCK_HEADER: usize = 8;
 /// Every archive the game ships stays below this.
@@ -54,11 +57,27 @@ pub fn stored_start(at: usize) -> usize {
     at / BLOCK_SIZE * (BLOCK_SIZE + BLOCK_HEADER)
 }
 
+/// A file that a bundle does not have yet.
+pub enum New {
+    Ebx(String),
+    Resource(String, Resource),
+    /// With the hash of the name of the file it belongs to.
+    Chunk(Guid, u32),
+}
+
+struct Addition {
+    file: New,
+    data: Vec<u8>,
+    place: Location,
+}
+
 #[derive(Default)]
 pub struct Overlay {
     chunks: HashMap<Guid, (Location, usize)>,
     /// By resource type and name; an EBX file has no type.
     files: HashMap<(Option<u32>, String), (Location, usize)>,
+    /// By the bundle's name, without its platform.
+    additions: HashMap<String, Vec<Addition>>,
     archives: Vec<Vec<u8>>,
     /// Where data that was already added is, so it is stored once.
     known: HashMap<Vec<u8>, Location>,
@@ -102,6 +121,13 @@ impl Overlay {
     pub fn file(&mut self, resource: Option<u32>, name: &str, data: &[u8]) -> Result<()> {
         let place = self.add(data)?;
         self.files.insert((resource, name.to_owned()), (place, data.len()));
+        Ok(())
+    }
+
+    /// Put a new file in a bundle, whose name has no platform in front.
+    pub fn add_file(&mut self, bundle: &str, file: New, data: Vec<u8>) -> Result<()> {
+        let place = self.add(&data)?;
+        self.additions.entry(bundle.to_lowercase()).or_default().push(Addition { file, data, place });
         Ok(())
     }
 
@@ -150,15 +176,20 @@ impl Overlay {
             let (mut list, list_place, mut places) = table.bundle_parts(archive, row)?;
             let bundle = Bundle::parse(&list, &places)?;
             let mut resized = Vec::new();
-            if !self.repoint(&bundle, &mut places, &mut resized)? {
+            let additions = row.name.to_lowercase();
+            let additions = additions.strip_prefix(PLATFORM).and_then(|name| self.additions.get(name));
+            if !self.repoint(&bundle, &mut places, &mut resized)? && additions.is_none() {
                 continue;
             }
             for &(at, size) in &resized {
                 list[at..at + 4].copy_from_slice(&size.to_le_bytes());
             }
+            if let Some(additions) = additions {
+                list = extend(&list, &mut places, additions)?;
+            }
             // a list inside the table always has to be written again
             let inline = if list_place.is_none() { list.clone() } else { Vec::new() };
-            let new_list = (list_place.is_some() && !resized.is_empty()).then_some(list);
+            let new_list = (list_place.is_some() && (!resized.is_empty() || additions.is_some())).then_some(list);
             bundles.push(BundleChange { row: table.bundle_row(number), inline, new_list, list_place, places });
         }
         Ok(Changes { path, chunks, bundles })
@@ -196,6 +227,30 @@ impl Overlay {
         }
         Ok(is_changed)
     }
+}
+
+/// List files a bundle did not have. Their places go behind the others of
+/// the same sort, as in the list.
+fn extend(list: &[u8], places: &mut Vec<Location>, additions: &[Addition]) -> Result<Vec<u8>> {
+    let mut list = BundleList::parse(list)?;
+    for addition in additions {
+        let (stored, size) = (store(&addition.data), addition.data.len());
+        match &addition.file {
+            New::Ebx(name) => {
+                places.insert(list.ebx_count(), addition.place);
+                list.add_ebx(name, &stored, size);
+            }
+            New::Resource(name, resource) => {
+                places.insert(list.ebx_count() + list.resource_count(), addition.place);
+                list.add_resource(name, *resource, &stored, size);
+            }
+            New::Chunk(guid, owner) => {
+                places.push(addition.place);
+                list.add_chunk(*guid, *owner, &stored, size);
+            }
+        }
+    }
+    Ok(list.to_bytes())
 }
 
 struct BundleChange {

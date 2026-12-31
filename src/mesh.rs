@@ -88,6 +88,11 @@ fn text_at(raw: &[u8], at: u64) -> Result<String> {
 }
 
 impl Section {
+    /// Where the mesh file describes it.
+    pub fn at(&self) -> usize {
+        self.at
+    }
+
     fn parse(raw: &[u8], at: usize) -> Result<Section> {
         bytes::slice(raw, at, SECTION_SIZE)?;
         let bones_at = bytes::u64_le(raw, at + 0x10)? as usize;

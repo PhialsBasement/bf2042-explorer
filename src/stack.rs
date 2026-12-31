@@ -7,6 +7,10 @@
 //! - `<path>.<kind>`, such as `.mesh` or `.ebx`, replaces a file's raw bytes;
 //! - `chunks/<2 digits>/<id>.chunk` replaces a chunk's.
 //!
+//! What the game does not have goes into a bundle: the same names, inside
+//! `add/<bundle>.bundle/`. A file that is neither EBX nor a chunk needs one
+//! named `<path>.<kind>.info` beside it, with its id and meta in hex.
+//!
 //! Mods stack in the order of their names, and the last one wins. A name that
 //! starts with "_" is left out.
 use std::collections::BTreeMap;
@@ -16,7 +20,8 @@ use image::RgbaImage;
 use rayon::prelude::*;
 
 use crate::archive::{Guid, MODS};
-use crate::overlay::{self, Overlay};
+use crate::bundle_list::Resource;
+use crate::overlay::{self, New, Overlay};
 use crate::store::Store;
 use crate::texture::Texture;
 use crate::{bytes, kinds, Error, Result};
@@ -25,6 +30,11 @@ pub const FOLDER: &str = "Overlays";
 /// Written into Mods, so that only a folder made here is ever replaced.
 const LIST: &str = "overlays.txt";
 const OFF: char = '_';
+const ADD: &str = "add/";
+const BUNDLE_END: &str = ".bundle/";
+const INFO: &str = "info";
+/// An info file holds an id of this many bytes, then the meta.
+const ID_SIZE: usize = 8;
 /// Notes and licences that mods come with.
 const IGNORED: [&str; 4] = ["txt", "md", "jpg", "license"];
 
@@ -32,6 +42,8 @@ const IGNORED: [&str; 4] = ["txt", "md", "jpg", "license"];
 enum Target {
     Chunk(Guid),
     File(Option<u32>, String),
+    /// What the bundle of this name gets: a file, and its info if it has one.
+    New(String, Box<Target>, Vec<u8>),
 }
 
 pub struct Report {
@@ -108,6 +120,7 @@ pub fn build(store: &Store) -> Result<Report> {
         match target {
             Target::Chunk(guid) => overlay.chunk(guid, &data)?,
             Target::File(resource, path) => overlay.file(resource, &path, &data)?,
+            Target::New(bundle, file, info) => overlay.add_file(&bundle, new_file(*file, &info)?, data)?,
         }
     }
     report.tables = install(store, overlay, &report.mods)?;
@@ -117,6 +130,7 @@ pub fn build(store: &Store) -> Result<Report> {
 fn label(store: &Store, target: &Target) -> String {
     match target {
         Target::File(_, path) => path.clone(),
+        Target::New(_, file, _) => label(store, file),
         Target::Chunk(guid) => store
             .by_guid(guid, kinds::CHUNK)
             .map_or_else(|| bytes::hex(guid), |i| store.index.entries[i].path.clone()),
@@ -128,22 +142,60 @@ fn read(store: &Store, folder: &Path, file: &Path) -> Result<Vec<(Target, Vec<u8
     let inside = file.strip_prefix(folder).map_err(|e| Error::new(e.to_string()))?;
     let inside = inside.to_string_lossy().replace('\\', "/").to_lowercase();
     let (path, extension) = inside.rsplit_once('.').ok_or_else(|| Error::new("has no extension"))?;
-    if IGNORED.contains(&extension) {
+    if IGNORED.contains(&extension) || extension == INFO {
         return Ok(Vec::new());
+    }
+    if let Some((bundle, inside)) = inside.strip_prefix(ADD).and_then(|rest| rest.split_once(BUNDLE_END)) {
+        return Ok(vec![added(bundle, inside, file)?]);
     }
     if extension == "png" {
         return repaint(store, path, &picture(file)?);
     }
     let data = std::fs::read(file)?;
     if extension == kinds::CHUNK {
-        let guid = path.rsplit('/').next().and_then(bytes::from_hex).and_then(|g| g.try_into().ok());
-        let guid = guid.ok_or_else(|| Error::new("is not named after a chunk"))?;
+        let guid = chunk_guid(path)?;
         store.by_guid(&guid, kinds::CHUNK).ok_or_else(|| Error::new("the game has no such chunk"))?;
         return Ok(vec![(Target::Chunk(guid), data)]);
     }
     let resource = kinds::resource(extension).ok_or_else(|| Error::new("is of a kind that cannot be replaced"))?;
     store.find(path, &kinds::name(resource)).ok_or_else(|| Error::new("the game has no such file"))?;
     Ok(vec![(Target::File(resource, path.to_owned()), data)])
+}
+
+fn chunk_guid(path: &str) -> Result<Guid> {
+    let guid = path.rsplit('/').next().and_then(bytes::from_hex).and_then(|g| g.try_into().ok());
+    guid.ok_or_else(|| Error::new("is not named after a chunk"))
+}
+
+fn added(bundle: &str, inside: &str, file: &Path) -> Result<(Target, Vec<u8>)> {
+    let (path, extension) = inside.rsplit_once('.').ok_or_else(|| Error::new("has no extension"))?;
+    let data = std::fs::read(file)?;
+    if extension == kinds::CHUNK {
+        return Ok((Target::New(bundle.to_owned(), Box::new(Target::Chunk(chunk_guid(path)?)), info_of(file)?), data));
+    }
+    let resource = kinds::resource(extension).ok_or_else(|| Error::new("is of a kind that cannot be added"))?;
+    let info = match resource {
+        None => Vec::new(),
+        Some(_) => info_of(file)?,
+    };
+    Ok((Target::New(bundle.to_owned(), Box::new(Target::File(resource, path.to_owned())), info), data))
+}
+
+/// What the file beside a new one says about it.
+fn info_of(file: &Path) -> Result<Vec<u8>> {
+    let text = std::fs::read_to_string(format!("{}.{INFO}", file.display()))?;
+    bytes::from_hex(&text).ok_or_else(|| Error::new("has an info file that is not hex"))
+}
+
+fn new_file(file: Target, info: &[u8]) -> Result<New> {
+    match file {
+        Target::Chunk(guid) => Ok(New::Chunk(guid, bytes::u32_le(info, 0)?)),
+        Target::File(None, path) => Ok(New::Ebx(path)),
+        Target::File(Some(kind), path) => {
+            Ok(New::Resource(path, Resource { kind, id: bytes::u64_le(info, 0)?, meta: bytes::array(info, ID_SIZE)? }))
+        }
+        Target::New(..) => Err(Error::new("a new file is inside another")),
+    }
 }
 
 fn picture(file: &Path) -> Result<RgbaImage> {
@@ -194,7 +246,12 @@ pub struct Writer {
 
 impl Writer {
     pub fn new(store: &Store, name: &str) -> Writer {
-        Writer { root: store.archive.root.join(FOLDER).join(name) }
+        Writer::at(&store.archive.root.join(FOLDER).join(name))
+    }
+
+    /// Save to a folder that is not in the game.
+    pub fn at(root: &Path) -> Writer {
+        Writer { root: root.to_owned() }
     }
 
     fn save(&self, inside: &str, data: &[u8]) -> Result<()> {
@@ -203,6 +260,28 @@ impl Writer {
             std::fs::create_dir_all(folder)?;
         }
         Ok(std::fs::write(path, data)?)
+    }
+
+    /// A new EBX file for a bundle.
+    pub fn new_ebx(&self, bundle: &str, path: &str, data: &[u8]) -> Result<()> {
+        self.file(&format!("{ADD}{bundle}{BUNDLE_END}{path}"), kinds::EBX, data)
+    }
+
+    /// A new file of another kind for a bundle.
+    pub fn new_resource(&self, bundle: &str, path: &str, resource: Resource, data: &[u8]) -> Result<()> {
+        let path = format!("{ADD}{bundle}{BUNDLE_END}{path}");
+        let kind = kinds::name(Some(resource.kind));
+        let info = [resource.id.to_le_bytes().as_slice(), &resource.meta].concat();
+        self.file(&path, &kind, data)?;
+        self.save(&format!("{path}.{}.{INFO}", kinds::extension(&kind)), bytes::hex(&info).as_bytes())
+    }
+
+    /// `owner` is the path of the mesh or texture that the chunk belongs to.
+    pub fn new_chunk(&self, bundle: &str, owner: &str, guid: &Guid, data: &[u8]) -> Result<()> {
+        let name = bytes::hex(guid);
+        let path = format!("{ADD}{bundle}{BUNDLE_END}chunks/{}/{name}.{}", &name[..2], kinds::CHUNK);
+        self.save(&path, data)?;
+        self.save(&format!("{path}.{INFO}"), bytes::hex(&bytes::name_hash(owner).to_le_bytes()).as_bytes())
     }
 
     /// A file's raw bytes, of one of the names in `kinds`.

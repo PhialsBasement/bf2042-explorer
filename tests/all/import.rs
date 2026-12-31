@@ -1,21 +1,14 @@
 //! Checks for putting new models and textures into the game's formats.
+use crate::store;
 use std::path::Path;
 
-use bf2042_explorer::{bc7, export, game, kinds, mesh, mesh_write, model::Model, skeleton::{self, Skeleton}, store::Store};
+use bf2042_explorer::{bc7, export, kinds, mesh, mesh_write, model::Model, skeleton::{self, Skeleton}, store::Store};
 use glam::{Vec2, Vec3};
 
 const BODY: &str = "characters/ai/rus/body/body_01/ai_rus_m_body_01_mesh";
 const SOLDIER: &str = "characters/_soldier/_soldierskeleton";
 /// The hips' number in the soldier skeleton.
 const HIPS: usize = 8;
-
-fn store() -> Option<Store> {
-    if game::find().is_err() {
-        eprintln!("skipped: Battlefield 2042 is not installed here");
-        return None;
-    }
-    Some(Store::open(&|_| {}).expect("the game should open"))
-}
 
 fn triangle() -> Model {
     Model {
@@ -54,7 +47,7 @@ const UPPER: usize = 1;
 #[test]
 fn a_model_written_into_a_body_reads_back_the_same() {
     let Some(store) = store() else { return };
-    let (mesh, data) = rebuilt(&store, &[None, Some(&triangle())]);
+    let (mesh, data) = rebuilt(store, &[None, Some(&triangle())]);
     let shapes = mesh.lods[0].shapes_in(&data).unwrap();
     let drawn = |s: &mesh::Shape| s.indices.chunks_exact(3).filter(|f| f[0] != f[1]).count();
     assert_eq!((drawn(&shapes[0]), drawn(&shapes[UPPER])), (0, 1));
@@ -74,7 +67,7 @@ fn a_model_can_be_larger_than_the_one_it_replaces() {
     model.uvs.resize(past_16_bits, Vec2::ONE);
     model.influences.resize(past_16_bits, vec![(HIPS, 1.0)]);
     model.indices.extend([0, 1, last]);
-    let (mesh, data) = rebuilt(&store, &[Some(&triangle()), Some(&model)]);
+    let (mesh, data) = rebuilt(store, &[Some(&triangle()), Some(&model)]);
     let shapes = mesh.lods[0].shapes_in(&data).unwrap();
     assert_eq!(shapes[UPPER].positions.len(), past_16_bits);
     assert_eq!(shapes[UPPER].indices, [0, 1, 2, 0, 1, last]);

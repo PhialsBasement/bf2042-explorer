@@ -1,17 +1,26 @@
 //! Browse, search, preview and export Battlefield 2042's files.
 pub mod archive;
 pub mod bc7;
+pub mod boxes;
+pub mod bundle_list;
 pub mod bytes;
 pub mod ebx;
+pub mod ebx_new;
+pub mod ebx_write;
 pub mod export;
 pub mod game;
 pub mod index;
 pub mod initfs;
 pub mod kinds;
+pub mod material;
 pub mod mesh;
+pub mod mesh_new;
 pub mod mesh_write;
 pub mod model;
+pub mod object;
 pub mod overlay;
+pub mod physics;
+pub mod scenery;
 pub mod skeleton;
 pub mod stack;
 pub mod sound;

@@ -1,7 +1,8 @@
 //! Rebuild a mesh's levels of detail around new geometry, of any size.
+use glam::Vec3;
 use half::f16;
 
-use crate::mesh::{Lod, Section, INDEX_16, INDEX_32};
+use crate::mesh::{Lod, Mesh, Section, INDEX_16, INDEX_32};
 use crate::model::Model;
 use crate::{Error, Result};
 
@@ -19,6 +20,7 @@ const SECTION_TRIANGLES: usize = 0x20;
 const SECTION_FIRST_INDEX: usize = 0x24;
 const SECTION_VERTEX_OFFSET: usize = 0x28;
 const SECTION_VERTICES: usize = 0x2c;
+const SECTION_BOUNDS: usize = 0xd0;
 
 struct Vertex {
     position: [f32; 3],
@@ -65,6 +67,17 @@ pub fn rebuild(raw: &mut [u8], lod: &Lod, models: &[Option<&Model>]) -> Result<V
     vertices.extend(indices);
     vertices.resize(vertices.len().next_multiple_of(ALIGNMENT), 0);
     Ok(vertices)
+}
+
+/// Say how large the whole mesh is, which decides when it is drawn. For
+/// meshes that do not bend.
+pub fn put_bounds(raw: &mut [u8], mesh: &Mesh, low: Vec3, high: Vec3) {
+    let mut write = |at: usize| {
+        raw[at..at + 12].copy_from_slice(bytemuck::bytes_of(&low.to_array()));
+        raw[at + 16..at + 28].copy_from_slice(bytemuck::bytes_of(&high.to_array()));
+    };
+    write(0);
+    mesh.lods.iter().flat_map(|lod| &lod.sections).for_each(|section| write(section.at + SECTION_BOUNDS));
 }
 
 fn put(raw: &mut [u8], at: usize, value: usize) {
@@ -126,7 +139,6 @@ fn vertices_of(model: &Model) -> Result<Vec<Vertex>> {
 
 /// The game's tangent runs against the texture's u axis.
 fn tangents(model: &Model) -> Vec<[f32; 4]> {
-    use glam::Vec3;
     let mut sums = vec![(Vec3::ZERO, Vec3::ZERO); model.positions.len()];
     for face in model.indices.chunks_exact(3) {
         let [a, b, c] = [0, 1, 2].map(|k| face[k] as usize);

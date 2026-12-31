@@ -1,24 +1,11 @@
 //! Checks against the installed game. Skipped, with a note, without it.
-use std::sync::OnceLock;
+use crate::store;
 
-use bf2042_explorer::{export, export::Form, game, index::Entry, kinds, mesh::Mesh, sound, store::Store, texture::Texture};
+use bf2042_explorer::{export, export::Form, index::Entry, kinds, mesh::Mesh, sound, store::Store, texture::Texture};
 
 const BODY: &str = "characters/heroes/charlie/body/body_01/charlie_body_01_mesh";
 const HANDS: &str = "characters/heroes/charlie/body/body_01/textures/t_charlie_body_01_hands_cs";
 const JINGLE: &str = "common/sound/ui/eor/bf01_ui_eor_transition-potm3_wave_01";
-
-fn store() -> Option<&'static Store> {
-    static STORE: OnceLock<Option<Store>> = OnceLock::new();
-    STORE
-        .get_or_init(|| {
-            if game::find().is_err() {
-                eprintln!("skipped: Battlefield 2042 is not installed here");
-                return None;
-            }
-            Some(Store::open(&|_| {}).expect("the game should open"))
-        })
-        .as_ref()
-}
 
 fn entry(store: &'static Store, path: &str, kind: &str) -> &'static Entry {
     &store.index.entries[store.find(path, kind).expect("file should be in the index")]
