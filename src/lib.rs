@@ -27,6 +27,7 @@ pub mod mesh_new;
 pub mod mesh_write;
 pub mod model;
 pub mod names;
+pub mod navmesh;
 pub mod new_map;
 pub mod object;
 pub mod overlay;

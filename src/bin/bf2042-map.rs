@@ -12,5 +12,11 @@ fn main() -> Result<()> {
     let output = Writer::for_map(&store, &plan.mod_name, &plan.name);
     let made = make(&store, &plan, path.parent().unwrap_or(Path::new(".")), &output)?;
     println!("{} ({}): {} objects in {} places, {} spawn points, with {} of the game's files", plan.title, plan.name, made.objects, made.copies, made.spawns, made.files);
+    for ways in &made.ways {
+        println!("bots {}: {} areas and {} leaps ({} KB)", ways.name, ways.areas, ways.leaps, ways.bytes / 1000);
+        for at in &ways.cut_off {
+            println!("  they cannot get from the first base to {at:?}");
+        }
+    }
     Ok(())
 }

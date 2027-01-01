@@ -169,6 +169,19 @@ fn placed_worlds(world: &Draft) -> Vec<(usize, String)> {
     places.map(|object| (object, world.text(world.target(world.field(object, "BundleName").unwrap()).unwrap()).unwrap().to_lowercase())).collect()
 }
 
+/// Whether a world has collision of its own. That of the
+/// terrain and the sea is in files of theirs.
+fn has_solid_scenery(world: &Draft) -> bool {
+    const PARTS_AT: usize = 96;
+    let is_a = |object: &usize, kinds: &[&str]| kinds.contains(&world.kind(*object).unwrap().name.as_str());
+    let apart: HashSet<usize> = (0..world.len()).filter(|object| is_a(object, &["TerrainEntityData", "WaterSurfaceEntityData"])).flat_map(|object| {
+        let (start, count) = world.list(world.at(object).unwrap() + PARTS_AT).unwrap();
+        (0..count).filter_map(move |row| world.target(start + 8 * row))
+    }).collect();
+    let solid = (0..world.len()).filter(|object| is_a(object, &["FBPhysicsComponentData"]));
+    solid.into_iter().any(|object| !apart.contains(&world.at(object).unwrap()))
+}
+
 /// What is wrong with a map's worlds: each needs a bundle with its file, and who
 /// places it has to list it, for itself and for the players.
 fn world_faults(map: &Map) -> Vec<String> {
@@ -186,7 +199,7 @@ fn world_faults(map: &Map) -> Vec<String> {
             wrong.push(format!("{name} has scenery, and no materials for it"));
         }
         let solid = has("/staticmodelgroup.physics", None) && has("/staticmodelgroup.physics", kinds::resource("physics").unwrap());
-        if kinds.contains("FBPhysicsComponentData") && !solid {
+        if has_solid_scenery(&world) && !solid {
             wrong.push(format!("{name} is solid, and has no collision"));
         }
         let (start, count) = if world.target(world.at(0).unwrap() + OBJECTS_AT).is_some() { world.list(world.at(0).unwrap() + OBJECTS_AT).unwrap() } else { (0, 0) };

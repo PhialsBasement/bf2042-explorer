@@ -128,6 +128,11 @@ cargo run --release --bin bf2042-overlays
   by Greg Zaal and Jarod Guest, CC0. It is too large to be here: save its 8K
   HDR as `maps/empty/sky.hdr`.
 
+Bots get meshes of everywhere that soldiers, vehicles, large vehicles and
+aircraft can go, worked out from all that is solid. Soldiers also get the walls they can
+vault and the ledges they can climb or drop from. Making the map lists the
+flags and bases that each of them cannot get to from the first base.
+
 The level is written from nothing. With it come only files that every stock
 map loads for a match, and the game's compiled shaders, animations and
 materials, which cannot be made anew.

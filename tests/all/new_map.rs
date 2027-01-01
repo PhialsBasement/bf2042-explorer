@@ -483,6 +483,44 @@ fn a_plan_that_cannot_be_a_map_is_an_error() {
     }
 }
 
+/// The game looks for it in the level's list of objects,
+/// and waits until all of the chunk is there.
+#[test]
+fn a_level_names_the_meshes_that_bots_use() {
+    const SIZE_AT: usize = 8;
+    const LAYER_AT: usize = 52;
+    let number = |data: &[u8]| u32::from_le_bytes(data[..4].try_into().unwrap());
+    let Some(target) = empty() else { return };
+    let map = target.join("MP_Empty");
+    let level = own(target, "MP_Empty", "mp_ridge");
+    let system = (0..level.len()).find(|&object| level.kind(object).unwrap().name == "PathfindingSystemEntityData");
+    let system = level.at(system.unwrap()).unwrap();
+    let (types, count) = level.list(system + 40).unwrap();
+    let types: BTreeSet<u32> = (0..count).map(|row| number(level.read(types + 4 * row, 4).unwrap())).collect();
+    let all = BTreeSet::from([0, 1, 2, 5]);
+    assert_eq!(types, all, "helicopters stayed on the ground without theirs");
+    let (objects, listed) = level.list(level.at(0).unwrap() + 72).unwrap();
+    assert!((0..listed).any(|row| level.target(objects + 8 * row) == Some(system)), "the game finds no mesh");
+
+    let asset = files(&map).into_iter().find(|path| path.ends_with("mods/empty/paths.ebx")).expect("no asset");
+    let asset = Draft::parse(&std::fs::read(asset).unwrap()).unwrap();
+    assert_eq!(level.imported(system + 48), Some((asset.guid(), asset.object_guid(0).unwrap())));
+    let at = asset.at(0).unwrap();
+    let id = bf2042_explorer::bytes::hex(asset.read(at + 40, 16).unwrap());
+    let mesh = files(&map).into_iter().find(|path| path.ends_with(format!("{id}.chunk"))).expect("no mesh");
+    let mesh = std::fs::read(mesh).unwrap();
+    let (sizes, rows) = asset.list(at + 32).unwrap();
+    assert_eq!(number(asset.read(at + 56, 4).unwrap()) as usize, mesh.len());
+    let (mut start, mut layers) = (0, BTreeSet::new());
+    for row in 0..rows {
+        let size = number(asset.read(sizes + 4 * row, 4).unwrap());
+        assert_eq!(number(&mesh[start + SIZE_AT..]), size - 24, "each mesh says its own size");
+        layers.insert(number(&mesh[start + LAYER_AT..]));
+        start += size as usize;
+    }
+    assert_eq!((start, layers), (mesh.len(), all));
+}
+
 /// Ours is written from nothing. A stock map's terrain that only got our heights
 /// kept the rest of its data, and the city was hidden from afar.
 #[test]

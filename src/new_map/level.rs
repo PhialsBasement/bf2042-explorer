@@ -26,7 +26,12 @@ const RULE_FILES: [&str; 3] = [RULES, "teams_team1vsteam2", BASE];
 /// What a level has for all modes, in the same way.
 const LEVEL_FILES: [&str; 2] = ["gmc_gamemode_listener", "micasetuplogic"];
 /// What a level has of its own for bots and for light that is not baked.
-const SYSTEMS: [&str; 2] = ["PathfindingSystemEntityData", "DynamicEnlightenEntityData"];
+const SYSTEMS: [&str; 2] = [PATHS, "DynamicEnlightenEntityData"];
+const PATHS: &str = "PathfindingSystemEntityData";
+/// Who it has meshes for, as numbers, and its asset.
+const PATH_TYPES_AT: usize = 40;
+const PATH_TYPE_SIZE: usize = 4;
+const PATH_ASSET_AT: usize = 48;
 /// The light that the sky and the ground give to what is in the shade. The game
 /// only works it out for a level with a grid of places where it is known, and
 /// without one no colour is seen there. This map has a grid without any places,
@@ -136,6 +141,20 @@ impl Worlds {
             file.point(row, file.at(new)?)?;
             self.areas.push((file.guid(), id));
         }
+        level.file = file.to_bytes();
+        Ok(())
+    }
+
+    /// Name the navmeshes of the level, and who they are for.
+    /// The game loads all of them with the level.
+    pub fn set_paths(&mut self, (asset, object): (Guid, Guid), layers: &[u32]) -> Result<()> {
+        let level = &mut self.all[0];
+        let mut file = Draft::parse(&level.file)?;
+        let system = file.at(find(&file, PATHS)?)?;
+        file.keep_rows(system + PATH_TYPES_AT, PATH_TYPE_SIZE, &|file, row| {
+            file.read(row, PATH_TYPE_SIZE).is_ok_and(|kind| layers.iter().any(|layer| kind == layer.to_le_bytes()))
+        })?;
+        file.import(system + PATH_ASSET_AT, asset, object)?;
         level.file = file.to_bytes();
         Ok(())
     }

@@ -21,6 +21,7 @@ oozextract = "0.5.8"
 parry3d = "0.17"
 postcard = { version = "1", features = ["use-std"] }
 rayon = "1"
+rerecast = { version = "1", default-features = false, features = ["std"] }
 rfd = "0.15"
 rodio = { version = "0.20", default-features = false, features = ["wav"] }
 serde = { version = "1", features = ["derive"] }

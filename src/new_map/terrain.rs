@@ -187,13 +187,17 @@ fn height_layer(pieces: &[Piece]) -> Vec<u8> {
     let mut out = Bytes::default();
     // a picture of 4096 by 3072 that has all tiles the game draws at once
     out.numbers(&[side, 4096, 3072, 0]).floats(&[HIGHEST, -1.0]).numbers(&[u32::MAX, 5, 6, 4, 2, side, 4, 4, 0, 67, 1, 64]).floats(&[0.25]);
-    out.numbers(&[pieces.len() as u32, 0, tiles_in(pieces), TABLE_LEVELS as u32, BORDER as u32]);
+    // the game makes room for this many tables and no more
+    let tables = pieces.len() as u32 - tiles_in(pieces);
+    out.numbers(&[pieces.len() as u32, 0, tiles_in(pieces), tables, BORDER as u32]);
     for piece in pieces {
+        // the table of a tile is in the tile's own file
+        let table: &[u16] = if piece.tile.is_some() { &[] } else { &piece.table };
         let metres = |height: u16| f32::from(height) / 65536.0 * HIGHEST;
         let high = piece.low + piece.size;
         out.floats(&[piece.low.x, metres(piece.table[0]), piece.low.y, high.x, metres(piece.table[1]), high.y, ERROR]);
-        // it is not empty, has a table, and its tile is in a file of its own
-        out.bytes(&[0, 1, u8::from(piece.tile.is_some()), 0, 0]).bytes(cast_slice(&piece.table));
+        // not empty, and with a table or a tile, never both
+        out.bytes(&[0, u8::from(!table.is_empty()), u8::from(piece.tile.is_some()), 0, 0]).bytes(cast_slice(table));
         out.bytes(&[u8::from(piece.has_parts())]);
     }
     out.0
@@ -428,6 +432,27 @@ mod tests {
             }
         }
         from
+    }
+
+    /// More tables than the head says overwrite the memory
+    /// behind them, and the game crashes some time later.
+    #[test]
+    fn there_are_as_many_tables_as_the_game_makes_room_for() {
+        const HEAD: usize = 96;
+        const TABLES_AT: usize = 88;
+        const FLAGS_AT: usize = 28;
+        const TABLE_SIZE: usize = 1364;
+        let pieces = pieces("test", &Depths::under(&[], None));
+        let layer = height_layer(&pieces);
+        let (mut at, mut tables) = (HEAD, 0);
+        for piece in &pieces {
+            let [_, has_table, has_tile] = layer[at + FLAGS_AT..at + FLAGS_AT + 3] else { panic!("the layer ends early") };
+            assert_eq!((has_table, has_tile), if piece.tile.is_some() { (0, 1) } else { (1, 0) });
+            tables += u32::from(has_table);
+            at += FLAGS_AT + 5 + usize::from(has_table) * TABLE_SIZE + 1;
+        }
+        assert_eq!(at, layer.len());
+        assert_eq!(layer[TABLES_AT..TABLES_AT + 4], tables.to_le_bytes());
     }
 
     /// The server crashed on tiles that did not say how long their rows are.
