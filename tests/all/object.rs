@@ -50,7 +50,7 @@ fn solid(raw: &[u8]) -> Option<Solid> {
         blueprint: file.object_guid(0)?,
         entity: file.object_guid(1)?,
         mesh: file.imported(at(1) + 208)?,
-        collision: file.imported(at(after + 1) + 112)?,
+        collision: Some(file.imported(at(after + 1) + 112)?),
         low: corner(boxes),
         high: corner(boxes + 16),
         bodies: (3..after)

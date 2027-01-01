@@ -1,0 +1,15 @@
+{
+  "mod_name": "empty",
+  "name": "MP_Empty",
+  "title": "Empty",
+  "mode": "ConquestSmall0",
+  "sun": { "direction": 40, "height": 48 },
+  "sky": "sky.hdr",
+  "bases": [
+    { "at": [-60, 100, 0], "spawns": 16 },
+    { "at": [60, 100, 0], "spawns": 16 }
+  ],
+  "objects": [
+    { "name": "box", "shape": { "box": [200, 4, 100] }, "places": [{ "at": [0, 96, 0] }] }
+  ]
+}

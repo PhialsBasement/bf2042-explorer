@@ -1,16 +1,26 @@
 //! Every check in one program, as each one more would hold the whole app.
+mod assemble;
 mod bundle_list;
+mod cut;
 mod damaged;
 mod ebx_write;
 mod game;
 mod import;
 mod key;
+mod layout;
+mod looks;
+mod map;
 mod material;
+mod menu;
 mod mesh_new;
+mod new_map;
 mod object;
 mod overlay;
 mod physics;
 mod scenery;
+mod streaming;
+mod table;
+mod terrain;
 
 use std::sync::OnceLock;
 

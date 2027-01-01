@@ -45,6 +45,14 @@ pub fn text(data: &[u8], at: usize) -> Result<String> {
     Ok(rest[..end].iter().map(|&b| b as char).collect())
 }
 
+/// The bytes of a text that was read with `text`, where each byte is a letter.
+pub fn from_text(text: &str) -> Vec<u8> {
+    if text.chars().all(|letter| (letter as u32) < 0x100) {
+        return text.chars().map(|letter| letter as u8).collect();
+    }
+    text.as_bytes().to_vec()
+}
+
 pub fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -1,175 +1,368 @@
 //! Overlays: new versions of files, without touching the originals.
 //!
-//! New data goes uncompressed into new archives, and copies of the tables
-//! that name those files are changed to point at them. All of it is written
-//! to the game's Mods folder, where dinput8.dll finds it. The tables' signatures
-//! no longer match, which dinput8.dll tells the game to accept.
-use std::collections::HashMap;
+//! New data goes into new archives, and copies of the tables that name those
+//! files are changed to point at them. All of it is written to the game's Mods
+//! folder, where dinput8.dll finds it. The tables' signatures no longer match,
+//! which dinput8.dll tells the game to accept.
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
-use crate::archive::{Archive, Bundle, Guid, Location, Toc, SIGNATURE_SIZE};
-use crate::bundle_list::{BundleList, Resource};
-use crate::{bytes, Error, Result};
+use crate::archive::{Archive, Bundle, Guid, Item, Location, Toc, SIGNATURE_SIZE};
+use crate::archives::{save, stored_start, Archives, Data, Stored};
+use crate::bundle_list::{Placed, Resource, Wanted};
+use crate::ebx_write::Draft;
+use crate::layout::Layout;
+use crate::map::{self, Changed, Copied, Rename};
+use crate::menu;
+use crate::table;
+use crate::{bytes, kinds, Error, Result};
 
-/// Every map can read this install chunk.
-const HOME: &str = "Win32/installation/everythinginstallpackage";
-const ARCHIVE_LIMIT: u32 = 255;
-/// Each install chunk lists its archives here: a version, then the size of
-/// every archive from number 0 to 255. Zero means there is none, and the
-/// game crashes when a table names an archive that is not listed.
-const ARCHIVE_LIST: &str = "cas.digest";
-const LIST_VERSION: u32 = 1;
-const LIST_SIZE: usize = 4 + 4 * (ARCHIVE_LIMIT as usize + 1);
 /// Every bundle's name starts with this.
 const PLATFORM: &str = "win32/";
-const BLOCK_SIZE: usize = 0x1_0000;
-const BLOCK_HEADER: usize = 8;
-/// Every archive the game ships stays below this.
-const ARCHIVE_SIZE_LIMIT: usize = 0x1000_0000;
-/// A table keeps this in the size of every bundle.
-const BUNDLE_FLAG: u32 = 0x4000_0000;
+/// A table keeps this in the size of every bundle, above the size itself.
+pub(crate) const BUNDLE_FLAG: u32 = 0x4000_0000;
 const BUNDLE_HEADER: usize = 32;
-/// Marks a place in a new archive until that archive has its number.
-const DRAFT: u32 = 0xffff_0000;
-
-/// Data framed the way the game stores what does not compress.
-pub fn store(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(stored_size(data.len()));
-    for block in data.chunks(BLOCK_SIZE) {
-        let size = block.len() as u32;
-        out.extend(size.to_be_bytes());
-        // the size's top four bits share a byte with the marker
-        out.extend([0x00, 0x70 | (size >> 16) as u8]);
-        out.extend((size as u16).to_be_bytes());
-        out.extend(block);
-    }
-    out
-}
-
-pub fn stored_size(size: usize) -> usize {
-    size + size.div_ceil(BLOCK_SIZE) * BLOCK_HEADER
-}
-
-/// Where the block holding this byte starts, once stored.
-pub fn stored_start(at: usize) -> usize {
-    at / BLOCK_SIZE * (BLOCK_SIZE + BLOCK_HEADER)
-}
 
 /// A file that a bundle does not have yet.
+#[derive(Clone, Debug)]
 pub enum New {
     Ebx(String),
     Resource(String, Resource),
     /// With the hash of the name of the file it belongs to.
     Chunk(Guid, u32),
+    /// A chunk that the map's table has whole, of which the bundle only has what
+    /// is behind this many bytes: the small versions of a picture.
+    Streamed(Guid, u32, u32),
 }
 
-struct Addition {
-    file: New,
-    data: Vec<u8>,
-    place: Location,
+impl std::fmt::Display for New {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            New::Ebx(name) | New::Resource(name, _) => f.write_str(name),
+            New::Chunk(guid, _) | New::Streamed(guid, ..) => write!(f, "chunk {}", bytes::hex(guid)),
+        }
+    }
 }
 
-#[derive(Default)]
+type Addition = (New, Stored);
+
 pub struct Overlay {
-    chunks: HashMap<Guid, (Location, usize)>,
+    target: PathBuf,
+    archives: Archives,
+    chunks: HashMap<Guid, Stored>,
     /// By resource type and name; an EBX file has no type.
-    files: HashMap<(Option<u32>, String), (Location, usize)>,
+    files: HashMap<(Option<u32>, String), Stored>,
     /// By the bundle's name, without its platform.
     additions: HashMap<String, Vec<Addition>>,
-    archives: Vec<Vec<u8>>,
-    /// Where data that was already added is, so it is stored once.
-    known: HashMap<Vec<u8>, Location>,
+    /// Maps of our own.
+    maps: Vec<NewMap>,
+    /// The ids of their descriptions.
+    levels: Vec<Guid>,
+    /// The menu's files that got records for them.
+    menu: HashMap<String, Draft>,
 }
 
+/// What a new map has other than its stock map.
+#[derive(Default)]
+pub struct MapChanges {
+    pub changed: Changed,
+    /// New files, by the bundle that gets them. Like all else here, bundles go
+    /// by the stock map's name.
+    pub added: Vec<(String, New, Data)>,
+    /// Bundles that the stock map does not have, each for a world of its name.
+    pub bundles: Vec<String>,
+    /// Chunks that are only in the map's table: the near levels of detail of
+    /// meshes.
+    pub loose: Vec<(Guid, Data)>,
+    /// All that the map has. Without this it has all that its stock map has.
+    pub only: Option<Wanted>,
+}
+
+/// A map's table, still to be written.
+struct NewMap {
+    /// Paths below `Data`, without an extension.
+    like: String,
+    table: String,
+    signature: Vec<u8>,
+    bundles: Vec<PlacedBundle>,
+    chunks: Vec<(Guid, Location)>,
+}
+
+const LAYOUT: &str = "Data/layout.toc";
+/// The list of all levels, by the ids of their descriptions, in order. A
+/// server that is told to load a level looks for it here, and crashes when
+/// it is missing.
+const LEVEL_LIST: &str = "worldlistreport";
+/// Where that file keeps its list.
+const LEVELS_AT: usize = 32;
+const DESCRIPTION: &str = "/description";
+/// Holds every level's description, which the game reads as it starts.
+const DESCRIPTIONS: &str = "common/gamesetup/gameconfigurations/kingstongameconfiguration";
+
+/// The tables with the menu's files.
+const MENU_TABLES: [&str; 2] = ["ui.toc", "globals.toc"];
+/// What the names of the files with the maps' records have in them.
+const MENU_RECORDS: &str = "/uileveldescriptionmetadata";
+const LOADING_SCREENS: &str = "common/ui/loadingscreen/loadingscreenconfig";
+const LEVEL_TITLE: &str = "_leveldescription";
+
 impl Overlay {
-    fn add(&mut self, data: &[u8]) -> Result<Location> {
-        if let Some(place) = self.known.get(data) {
-            return Ok(*place);
-        }
-        let place = self.append(store(data))?;
-        self.known.insert(data.to_vec(), place);
-        Ok(place)
+    /// One that is written below `target` while it is filled.
+    pub fn new(archive: &Archive, target: &Path) -> Result<Overlay> {
+        Ok(Overlay {
+            target: target.to_owned(),
+            archives: Archives::new(archive, target)?,
+            chunks: HashMap::new(),
+            files: HashMap::new(),
+            additions: HashMap::new(),
+            maps: Vec::new(),
+            levels: Vec::new(),
+            menu: HashMap::new(),
+        })
     }
 
-    /// Put bytes in an archive exactly as they are.
-    fn append(&mut self, stored: Vec<u8>) -> Result<Location> {
-        if stored.len() >= ARCHIVE_SIZE_LIMIT {
-            return Err(Error::new("a file is too large for an archive"));
-        }
-        if self.archives.last().is_none_or(|a| a.len() + stored.len() >= ARCHIVE_SIZE_LIMIT) {
-            self.archives.push(Vec::new());
-        }
-        let number = self.archives.len() - 1;
-        let archive = &mut self.archives[number];
-        let place = Location { cas: DRAFT | number as u32, offset: archive.len() as u32, size: stored.len() as u32 };
-        archive.extend(stored);
-        Ok(place)
+    /// Use the archives of the last overlay, in `old`, that hold these files.
+    pub fn keep<'a>(&mut self, old: &Path, files: impl Iterator<Item = &'a Path>) -> Result<()> {
+        self.archives.keep(old, files)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.archives.is_empty()
+    /// Make a new map from a stock one. `like` is the word in that one's
+    /// paths, such as `mp_ridge`, and `name` takes its place.
+    pub fn map(&mut self, archive: &Archive, like: &str, name: &str, changes: MapChanges) -> Result<()> {
+        let mut rename = Rename::new(like, name)?;
+        let file = format!("{}.toc", like.to_ascii_lowercase());
+        let path = archive.tables().into_iter().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(&file)));
+        let path = path.ok_or_else(|| Error::new(format!("the game has no map {like}")))?;
+        let raw = std::fs::read(&path)?;
+        let signature = bytes::slice(&raw, 0, SIGNATURE_SIZE)?.to_vec();
+        let table = Toc::parse(raw)?;
+        let read = |place| archive.read(place);
+        for row in &table.bundles {
+            rename.keep_hashed(&table.bundle(archive, row)?.items, &read)?;
+        }
+        check_bundles(&changes, &rename, &table)?;
+        let (mut added, mut loose) = self.add_new(changes.added, &rename)?;
+        let (ids, data): (Vec<Guid>, Vec<Data>) = changes.loose.into_iter().unzip();
+        let stored = self.archives.add_all(&data.iter().collect::<Vec<_>>())?;
+        loose.extend(ids.into_iter().zip(stored.iter().map(|stored| stored.place)));
+
+        let mut chunks = table.chunks()?;
+        let mut parts = Vec::new();
+        for row in &table.bundles {
+            let (list, _, places) = table.bundle_parts(archive, row)?;
+            parts.push((row.name.clone(), Placed::parse(&list, places)?));
+        }
+        if let Some(only) = &changes.only {
+            parts = only_wanted(parts, only)?;
+            chunks.retain(|(guid, _)| only.chunks.contains(guid));
+        }
+        chunks.extend(loose);
+        parts.extend(changes.bundles.iter().map(|name| (format!("{PLATFORM}{name}"), Placed::default())));
+        let mut bundles = Vec::new();
+        for (bundle, placed) in parts {
+            let mut add = |data: &[u8]| self.archives.add(data);
+            let mut copied = map::copy_bundle(&bundle, placed, &rename, &changes.changed, &read, &mut add)?;
+            if let Some(added) = added.remove(&bundle.to_lowercase()) {
+                copied.content.add_all(added.iter().map(|(file, stored)| (file, *stored)))?;
+            }
+            bundles.push(self.place_bundle(copied)?);
+        }
+        if let Some(bundle) = added.keys().next() {
+            return Err(Error::new(format!("{like} has no bundle {bundle}, and it is not a new one")));
+        }
+        self.describe(archive, &rename, name)?;
+        self.list_in_menu(archive, like, name)?;
+        self.edit_menu(archive, LOADING_SCREENS, &mut |file| menu::add_loading_screen(file, &rename).map(|_| true))?;
+        let inside = path.strip_prefix(archive.root.join("Data")).map_err(|e| Error::new(e.to_string()))?.with_extension("");
+        let like = inside.to_string_lossy().replace('\\', "/");
+        let table_name = rename.text(&like);
+        self.maps.push(NewMap { like, table: table_name, signature, bundles, chunks });
+        Ok(())
+    }
+
+    /// Store a map's new files. Returns them by bundle, and the chunks that the
+    /// map's table has to have whole.
+    fn add_new(&mut self, added: Vec<(String, New, Data)>, rename: &Rename) -> Result<(HashMap<String, Vec<Addition>>, Vec<(Guid, Location)>)> {
+        let renamed = added.into_iter().map(|(bundle, file, data)| {
+            let (file, data) = rename_new(file, data, rename)?;
+            Ok((bundle, file, data))
+        });
+        let added = renamed.collect::<Result<Vec<_>>>()?;
+        let stored = self.archives.add_all(&added.iter().map(|(.., data)| data).collect::<Vec<_>>())?;
+        let mut out: HashMap<String, Vec<Addition>> = HashMap::new();
+        // two worlds may have the same picture, but the table has it once
+        let mut loose: HashMap<Guid, Location> = HashMap::new();
+        for ((bundle, file, _), stored) in added.into_iter().zip(stored) {
+            if let New::Streamed(guid, ..) = file {
+                if loose.insert(guid, stored.place).is_some_and(|known| known != stored.place) {
+                    return Err(Error::new(format!("there are two different versions of {file}")));
+                }
+            }
+            out.entry(format!("{PLATFORM}{bundle}")).or_default().push((file, stored));
+        }
+        Ok((out, loose.into_iter().collect()))
+    }
+
+    /// The bundle as its table has it: the list goes in an archive, in front of
+    /// what it lists.
+    fn place_bundle(&mut self, bundle: Copied) -> Result<PlacedBundle> {
+        let list = self.archives.append(&bundle.content.list.to_bytes())?;
+        Ok(PlacedBundle { name: bundle.name, places: [vec![list], bundle.content.places()].concat() })
+    }
+
+    /// Give a new map descriptions like its stock map's.
+    fn describe(&mut self, archive: &Archive, rename: &Rename, map: &str) -> Result<()> {
+        let wanted = format!("{PLATFORM}{DESCRIPTIONS}");
+        for path in archive.tables() {
+            let table = Toc::open(&path)?;
+            let Some(row) = table.bundles.iter().find(|b| b.name.eq_ignore_ascii_case(&wanted)) else { continue };
+            let items = table.bundle(archive, row)?.items;
+            let own = items.iter().filter(|i| i.resource.is_none() && rename.owns(&i.name));
+            let files = own.map(|i| Ok((i.name.clone(), archive.read(i.place)?))).collect::<Result<Vec<_>>>()?;
+            if files.is_empty() {
+                return Err(Error::new("the stock map has no description"));
+            }
+            for (name, mut data) in map::copy_files(files, rename)? {
+                if name.ends_with(LEVEL_TITLE) {
+                    let mut file = Draft::parse(&data)?;
+                    menu::set_level_title(&mut file, map)?;
+                    data = file.to_bytes();
+                }
+                if name.ends_with(DESCRIPTION) {
+                    self.levels.push(Draft::parse(&data)?.guid());
+                }
+                self.add_file(DESCRIPTIONS, New::Ebx(name), &data)?;
+            }
+            let list = items.iter().find(|i| i.resource.is_none() && i.name == LEVEL_LIST);
+            let list = list.ok_or_else(|| Error::new("the game has no list of levels"))?;
+            let list = self.with_levels(&archive.read(list.place)?)?;
+            return self.file(None, LEVEL_LIST, &list);
+        }
+        Err(Error::new("the game has no descriptions of levels"))
+    }
+
+    /// Give a new map a record like its stock map's.
+    fn list_in_menu(&mut self, archive: &Archive, like: &str, map: &str) -> Result<()> {
+        self.edit_menu(archive, MENU_RECORDS, &mut |file| menu::add_record(file, like, map))
+    }
+
+    /// Change the menu's files with `part` in their names. `change` says
+    /// whether it did anything.
+    fn edit_menu(&mut self, archive: &Archive, part: &str, change: &mut dyn FnMut(&mut Draft) -> Result<bool>) -> Result<()> {
+        let is_wanted = |item: &Item| item.resource.is_none() && item.name.contains(part);
+        for path in archive.tables().into_iter().filter(|p| MENU_TABLES.iter().any(|name| p.ends_with(name))) {
+            let table = Toc::open(&path)?;
+            let mut items = Vec::new();
+            for row in &table.bundles {
+                items.extend(table.bundle(archive, row)?.items.into_iter().filter(is_wanted));
+            }
+            if items.is_empty() {
+                continue;
+            }
+            items.dedup_by(|a, b| a.name == b.name);
+            for item in items {
+                let mut file = match self.menu.remove(&item.name) {
+                    Some(file) => file,
+                    None => Draft::parse(&archive.read(item.place)?)?,
+                };
+                if change(&mut file)? {
+                    self.file(None, &item.name, &file.to_bytes())?;
+                }
+                self.menu.insert(item.name, file);
+            }
+            return Ok(());
+        }
+        Err(Error::new(format!("the game has no menu files like {part}")))
+    }
+
+    /// The list of levels with all of ours in, each at its place.
+    fn with_levels(&self, stock: &[u8]) -> Result<Vec<u8>> {
+        let mut file = Draft::parse(stock)?;
+        let field = file.at(0)? + LEVELS_AT;
+        for id in &self.levels {
+            let (start, count) = file.list(field)?;
+            let mut before = 0;
+            while before < count && file.read(start + before * id.len(), id.len())? < id.as_slice() {
+                before += 1;
+            }
+            let row = file.grow_at(field, before, 1, id.len())?;
+            file.put(row, id)?;
+        }
+        Ok(file.to_bytes())
+    }
+
+    /// Write the new maps' tables, and the list of all tables with them in.
+    fn write_maps(&self, archive: &Archive) -> Result<Vec<PathBuf>> {
+        if self.maps.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut layout = Layout::parse(&std::fs::read(archive.root.join(LAYOUT))?)?;
+        let mut written = vec![PathBuf::from(LAYOUT)];
+        for map in &self.maps {
+            layout.add_table(&map.like, &map.table)?;
+            let path = PathBuf::from(format!("Data/{}.toc", map.table));
+            save(&self.target.join(&path), &table::build(&map.signature, &map.bundles, &map.chunks)?)?;
+            written.push(path);
+        }
+        save(&self.target.join(LAYOUT), &layout.to_bytes())?;
+        Ok(written)
     }
 
     pub fn chunk(&mut self, guid: Guid, data: &[u8]) -> Result<()> {
-        let place = self.add(data)?;
-        self.chunks.insert(guid, (place, data.len()));
+        let stored = self.archives.add(data)?;
+        self.chunks.insert(guid, stored);
         Ok(())
     }
 
     pub fn file(&mut self, resource: Option<u32>, name: &str, data: &[u8]) -> Result<()> {
-        let place = self.add(data)?;
-        self.files.insert((resource, name.to_owned()), (place, data.len()));
+        let stored = self.archives.add(data)?;
+        self.files.insert((resource, name.to_owned()), stored);
         Ok(())
     }
 
     /// Put a new file in a bundle, whose name has no platform in front.
-    pub fn add_file(&mut self, bundle: &str, file: New, data: Vec<u8>) -> Result<()> {
-        let place = self.add(&data)?;
-        self.additions.entry(bundle.to_lowercase()).or_default().push(Addition { file, data, place });
+    pub fn add_file(&mut self, bundle: &str, file: New, data: &[u8]) -> Result<()> {
+        if matches!(file, New::Streamed(..)) {
+            return Err(Error::new("only a new map can have streamed chunks of its own"));
+        }
+        let stored = self.archives.add(data)?;
+        self.additions.entry(bundle.to_lowercase()).or_default().push((file, stored));
         Ok(())
     }
 
-    /// Write everything below `target`; returns the tables that changed.
-    pub fn write(mut self, archive: &Archive, target: &Path) -> Result<Vec<PathBuf>> {
+    /// Write all that is left; returns the tables that changed.
+    pub fn write(mut self, archive: &Archive) -> Result<Vec<PathBuf>> {
         let changes = archive
             .tables()
             .into_par_iter()
             .map(|path| self.changes(archive, path))
             .collect::<Result<Vec<_>>>()?;
         let mut changes: Vec<Changes> = changes.into_iter().filter(|c| !c.is_empty()).collect();
-        if changes.is_empty() {
+        if changes.is_empty() && self.maps.is_empty() {
             return Err(Error::new("no table names any of these files"));
         }
         // a bundle whose files changed size needs a new list, kept as it is
         for bundle in changes.iter_mut().flat_map(|c| &mut c.bundles) {
             if let Some(list) = bundle.new_list.take() {
-                bundle.list_place = Some(self.append(list)?);
+                bundle.list_place = self.archives.append(&list)?;
             }
         }
-        let numbers = free_archives(archive, self.archives.len())?;
-        let list = Path::new("Data").join(HOME).join(ARCHIVE_LIST);
-        let mut sizes = std::fs::read(archive.root.join(&list))?;
-        for (&cas, data) in numbers.iter().zip(&self.archives) {
-            save(&target.join(archive.cas_inside(cas)?), data)?;
-            sizes = listed(&sizes, cas & 0xff, data.len() as u32)?;
+        let mut written = self.write_maps(archive)?;
+        for change in changes {
+            let inside = change.path.strip_prefix(&archive.root).map_err(|e| Error::new(e.to_string()))?.to_owned();
+            save(&self.target.join(&inside), &change.apply()?)?;
+            written.push(inside);
         }
-        save(&target.join(list), &sizes)?;
-        changes
-            .into_iter()
-            .map(|change| {
-                let inside = change.path.strip_prefix(&archive.root).map_err(|e| Error::new(e.to_string()))?.to_owned();
-                save(&target.join(&inside), &change.apply(&numbers)?)?;
-                Ok(inside)
-            })
-            .collect()
+        self.archives.finish(archive)?;
+        Ok(written)
     }
 
     /// What has to change in one table.
     fn changes(&self, archive: &Archive, path: PathBuf) -> Result<Changes> {
         let table = Toc::open(&path)?;
-        let ours = |(guid, row)| self.chunks.get(&guid).map(|(place, _)| (row, *place));
+        let ours = |(guid, row)| self.chunks.get(&guid).map(|stored| (row, stored.place));
         let chunks = table.chunk_rows()?.into_iter().filter_map(ours).collect();
         let mut bundles = Vec::new();
         for (number, row) in table.bundles.iter().enumerate() {
@@ -185,12 +378,13 @@ impl Overlay {
                 list[at..at + 4].copy_from_slice(&size.to_le_bytes());
             }
             if let Some(additions) = additions {
-                list = extend(&list, &mut places, additions)?;
+                let mut placed = Placed::parse(&list, places)?;
+                placed.add_all(additions.iter().map(|(file, stored)| (file, *stored)))?;
+                (list, places) = (placed.list.to_bytes(), placed.places());
             }
-            // a list inside the table always has to be written again
-            let inline = if list_place.is_none() { list.clone() } else { Vec::new() };
-            let new_list = (list_place.is_some() && (!resized.is_empty() || additions.is_some())).then_some(list);
-            bundles.push(BundleChange { row: table.bundle_row(number), inline, new_list, list_place, places });
+            let list_place = list_place.ok_or_else(|| Error::new(format!("{} has its list in the table", row.name)))?;
+            let new_list = (!resized.is_empty() || additions.is_some()).then_some(list);
+            bundles.push(BundleChange { row: table.bundle_row(number), new_list, list_place, places });
         }
         Ok(Changes { path, chunks, bundles })
     }
@@ -200,66 +394,115 @@ impl Overlay {
     fn repoint(&self, bundle: &Bundle, places: &mut [Location], resized: &mut Vec<(usize, u32)>) -> Result<bool> {
         let mut is_changed = false;
         for (item, place) in bundle.items.iter().zip(places.iter_mut()) {
-            let Some((new, size)) = self.files.get(&(item.resource, item.name.clone())) else { continue };
-            if *size != item.size as usize {
-                resized.push((item.size_at, *size as u32));
+            let Some(new) = self.files.get(&(item.resource, item.name.clone())) else { continue };
+            if new.size != item.size {
+                resized.push((item.size_at, new.size));
             }
-            *place = *new;
+            *place = new.place;
             is_changed = true;
         }
         for (chunk, place) in bundle.chunks.iter().zip(places[bundle.items.len()..].iter_mut()) {
-            let Some((new, whole)) = self.chunks.get(&chunk.guid) else { continue };
-            let (start, end) = (chunk.start as usize, (chunk.start + chunk.size) as usize);
+            let Some(new) = self.chunks.get(&chunk.guid) else { continue };
             is_changed = true;
-            if start == 0 {
-                if *whole != end {
-                    resized.push((chunk.size_at, *whole as u32));
+            if chunk.start == 0 {
+                if new.size != chunk.size {
+                    resized.push((chunk.size_at, new.size));
                 }
-                *place = *new;
+                *place = new.place;
                 continue;
             }
             // the bundle keeps just the low detail end of this chunk
-            if start % BLOCK_SIZE != 0 || *whole != end {
+            if chunk.start.checked_add(chunk.size) != Some(new.size) {
                 return Err(Error::new("a chunk that is loaded in parts must keep its size"));
             }
-            let skipped = stored_start(start) as u32;
-            *place = Location { cas: new.cas, offset: new.offset + skipped, size: new.size - skipped };
+            *place = new.tail(chunk.start)?;
         }
         Ok(is_changed)
     }
 }
 
-/// List files a bundle did not have. Their places go behind the others of
-/// the same sort, as in the list.
-fn extend(list: &[u8], places: &mut Vec<Location>, additions: &[Addition]) -> Result<Vec<u8>> {
-    let mut list = BundleList::parse(list)?;
-    for addition in additions {
-        let (stored, size) = (store(&addition.data), addition.data.len());
-        match &addition.file {
-            New::Ebx(name) => {
-                places.insert(list.ebx_count(), addition.place);
-                list.add_ebx(name, &stored, size);
-            }
-            New::Resource(name, resource) => {
-                places.insert(list.ebx_count() + list.resource_count(), addition.place);
-                list.add_resource(name, *resource, &stored, size);
-            }
-            New::Chunk(guid, owner) => {
-                places.push(addition.place);
-                list.add_chunk(*guid, *owner, &stored, size);
-            }
+/// New bundles have to be the map's own, and to have the world that they are
+/// for. The game asks for a bundle by the name that its world is placed by.
+fn check_bundles(changes: &MapChanges, rename: &Rename, table: &Toc) -> Result<()> {
+    let known: HashSet<String> = table.bundles.iter().map(|row| row.name.to_lowercase()).collect();
+    let mut worlds: Vec<(&str, Vec<u8>)> = Vec::new();
+    for (bundle, file, data) in &changes.added {
+        if matches!(file, New::Ebx(name) if name == bundle) && changes.bundles.contains(bundle) {
+            worlds.push((bundle, data.load()?.to_ascii_lowercase()));
         }
     }
-    Ok(list.to_bytes())
+    let changed = changes.changed.iter().filter(|((kind, _), _)| kind.is_none());
+    worlds.extend(changed.map(|((_, name), data)| (name.as_str(), data.to_ascii_lowercase())));
+    let names = |data: &[u8], bundle: &str| data.windows(bundle.len()).any(|text| text == bundle.as_bytes());
+    for bundle in &changes.bundles {
+        if !rename.owns(bundle) || known.contains(&format!("{PLATFORM}{bundle}")) {
+            return Err(Error::new(format!("{bundle} cannot be a new bundle of this map")));
+        }
+        if !worlds.iter().any(|(name, _)| name == bundle) {
+            return Err(Error::new(format!("the new bundle {bundle} has no world of its name")));
+        }
+        if !worlds.iter().any(|(name, data)| name != bundle && names(data, bundle)) {
+            return Err(Error::new(format!("no world of the map places the new one {bundle}")));
+        }
+    }
+    Ok(())
+}
+
+/// A new file by the new map's name, where it goes by the stock map's.
+fn rename_new(file: New, data: Data, rename: &Rename) -> Result<(New, Data)> {
+    match file {
+        New::Ebx(name) if rename.owns(&name) => {
+            let mut data = data.load()?.into_owned();
+            rename.apply(&mut data);
+            Ok((New::Ebx(rename.text(&name)), Data::Bytes(data)))
+        }
+        New::Resource(name, resource) if rename.owns(&name) => {
+            // the game finds these by a hash, which others have already
+            if [kinds::MESH, kinds::TEXTURE].contains(&kinds::name(Some(resource.kind)).as_str()) {
+                return Err(Error::new(format!("{name} has to be outside of the map's folder")));
+            }
+            Ok((New::Resource(rename.text(&name), resource), data))
+        }
+        file => Ok((file, data)),
+    }
+}
+
+/// The bundles that are wanted, with just what is wanted in them.
+fn only_wanted(all: Vec<(String, Placed)>, wanted: &Wanted) -> Result<Vec<(String, Placed)>> {
+    let mut found = Wanted::default();
+    let mut out = Vec::new();
+    for (name, placed) in all {
+        let short = name.rsplit('/').next().unwrap_or(&name).to_owned();
+        if !wanted.bundles.contains(&short) {
+            continue;
+        }
+        let (mut kept, mut here) = (Placed::default(), Wanted::default());
+        kept.take(&placed, wanted, &mut here)?;
+        found.files.extend(here.files);
+        found.bundles.insert(short);
+        out.push((name, kept));
+    }
+    if let Some(name) = wanted.bundles.difference(&found.bundles).next() {
+        return Err(Error::new(format!("the map has no bundle {name}")));
+    }
+    match wanted.files.difference(&found.files).next() {
+        Some((_, name)) => Err(Error::new(format!("no bundle has {name}"))),
+        None => Ok(out),
+    }
+}
+
+/// A bundle as a table has it: its name with the platform in front, and the
+/// places of its list and of all that this lists.
+pub struct PlacedBundle {
+    pub name: String,
+    pub places: Vec<Location>,
 }
 
 struct BundleChange {
     /// Where the table describes the bundle.
     row: usize,
-    /// The bundle's list, when the table itself holds it.
-    inline: Vec<u8>,
     new_list: Option<Vec<u8>>,
-    list_place: Option<Location>,
+    list_place: Location,
     places: Vec<Location>,
 }
 
@@ -275,89 +518,46 @@ impl Changes {
         self.chunks.is_empty() && self.bundles.is_empty()
     }
 
-    /// The whole table with everything changed. `numbers` are the archives'.
-    fn apply(&self, numbers: &[u32]) -> Result<Vec<u8>> {
-        let settle = |place: &Location| {
-            let cas = if place.cas & DRAFT == DRAFT { numbers[(place.cas & !DRAFT) as usize] } else { place.cas };
-            Location { cas, ..*place }
-        };
+    /// The whole table with everything changed.
+    fn apply(&self) -> Result<Vec<u8>> {
         let mut raw = std::fs::read(&self.path)?;
         for (row, place) in &self.chunks {
-            let place = settle(place);
             put(&mut raw, SIGNATURE_SIZE + row, &[place.cas, place.offset, place.size]);
         }
         for bundle in &self.bundles {
-            let places: Vec<_> = bundle.list_place.iter().chain(&bundle.places).map(settle).collect();
-            let data = contents(&bundle.inline, &places);
+            let data = contents(&[&[bundle.list_place], bundle.places.as_slice()].concat());
             let at = (raw.len() - SIGNATURE_SIZE) as u64;
             let entry = SIGNATURE_SIZE + bundle.row;
-            put(&mut raw, entry + 4, &[data.len() as u32 | BUNDLE_FLAG, (at >> 32) as u32, at as u32]);
+            put(&mut raw, entry + 4, &[flagged_size(&data)?, (at >> 32) as u32, at as u32]);
             raw.extend(data);
         }
         Ok(raw)
     }
 }
 
-/// A bundle's part of the table: a header, places, flags, inline names.
-fn contents(inline: &[u8], places: &[Location]) -> Vec<u8> {
+/// The size of a bundle's part of the table, as the table writes it.
+pub(crate) fn flagged_size(contents: &[u8]) -> Result<u32> {
+    let size = u32::try_from(contents.len()).ok().filter(|size| *size < BUNDLE_FLAG);
+    Ok(size.ok_or_else(|| Error::new("a bundle has too many files for a table"))? | BUNDLE_FLAG)
+}
+
+/// A bundle's part of the table: a header, the places of its list and files,
+/// and flags. Every table of the game keeps the list itself in an archive.
+pub(crate) fn contents(places: &[Location]) -> Vec<u8> {
     // each place here names its archive, which its flag announces
     let flags_at = (BUNDLE_HEADER + 12 * places.len()) as u32;
-    let inline_at = if inline.is_empty() { 0 } else { flags_at + places.len() as u32 };
     let start = BUNDLE_HEADER as u32;
-    let head = [inline_at, inline.len() as u32, flags_at, places.len() as u32, start, start, start, 0];
+    let head = [0, 0, flags_at, places.len() as u32, start, start, start, 0];
     let mut out: Vec<u8> = head.iter().flat_map(|w| w.to_be_bytes()).collect();
     out.extend(places.iter().flat_map(|p| [p.cas, p.offset, p.size]).flat_map(u32::to_be_bytes));
     out.extend(std::iter::repeat_n(1u8, places.len()));
-    out.extend(inline);
     out
-}
-
-/// The sizes of an install chunk's archives, by number.
-pub fn archive_sizes(list: &[u8]) -> Result<Vec<u32>> {
-    if list.len() != LIST_SIZE || bytes::u32_le(list, 0)? != LIST_VERSION {
-        return Err(Error::new("the list of archives has an unknown layout"));
-    }
-    (0..=ARCHIVE_LIMIT as usize).map(|i| bytes::u32_le(list, 4 + 4 * i)).collect()
-}
-
-fn listed(list: &[u8], number: u32, size: u32) -> Result<Vec<u8>> {
-    if archive_sizes(list)?[number as usize] != 0 {
-        return Err(Error::new(format!("archive {number} is already in use")));
-    }
-    let mut out = list.to_vec();
-    let at = 4 + 4 * number as usize;
-    out[at..at + 4].copy_from_slice(&size.to_le_bytes());
-    Ok(out)
 }
 
 fn put(raw: &mut [u8], at: usize, words: &[u32]) {
     for (i, word) in words.iter().enumerate() {
         raw[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_be_bytes());
     }
-}
-
-fn save(path: &Path, data: &[u8]) -> Result<()> {
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    std::fs::write(path, data)?;
-    Ok(())
-}
-
-/// The first numbers no archive of the game has.
-fn free_archives(archive: &Archive, count: usize) -> Result<Vec<u32>> {
-    let folder = archive.install_chunk(HOME).ok_or_else(|| Error::new("the game has no shared install chunk"))?;
-    let mut out = Vec::new();
-    for number in 1..=ARCHIVE_LIMIT {
-        let cas = folder << 8 | number;
-        if out.len() < count && !archive.root.join(archive.cas_inside(cas)?).exists() {
-            out.push(cas);
-        }
-    }
-    if out.len() < count {
-        return Err(Error::new("the game has too few free archive numbers"));
-    }
-    Ok(out)
 }
 
 /// Tells a texture where its second and third mip start once stored.

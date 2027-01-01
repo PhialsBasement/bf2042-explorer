@@ -1,0 +1,448 @@
+//! The map's own files: its three worlds, one inside the other, as the game's
+//! maps have them. The level has the scenery and the sky, the gameplay picks
+//! the mode, and the mode has the rules and the bases.
+use std::collections::HashMap;
+
+use glam::Vec3;
+
+use super::plan::{Base, Plan};
+use super::sea;
+use super::{id_of, is_a, ordered_ids, Files, FOLDER, LIKE, POINTER_SIZE};
+use crate::archive::Guid;
+use crate::assemble::{list_at, Assembly, Pick};
+use crate::ebx_new::{Class, Kind, Link, List, NewFile, Row};
+use crate::ebx_write::Draft;
+use crate::boxes::Bounds;
+use crate::{Error, Result};
+
+/// The name of the world that picks the mode.
+pub const GAMEPLAY: &str = "gameplay";
+const BASE: &str = "gmo_hq";
+const RULES: &str = "gm_conquest";
+/// What the rules are made of, by the names of the files that have them.
+const RULE_FILES: [&str; 3] = [RULES, "teams_team1vsteam2", BASE];
+/// What a level has for all modes, in the same way.
+const LEVEL_FILES: [&str; 2] = ["gmc_gamemode_listener", "micasetuplogic"];
+/// What a level has of its own for bots and for light that is not baked.
+const SYSTEMS: [&str; 2] = ["PathfindingSystemEntityData", "DynamicEnlightenEntityData"];
+/// The light that the sky and the ground give to what is in the shade. The game
+/// only works it out for a level with a grid of places where it is known, and
+/// without one no colour is seen there. This map has a grid without any places,
+/// where all gets the light of the open sky.
+const LIGHT_LIKE: &str = "mica/game/levels/mp/mp_rural/mp_rural";
+const LIGHT_GRID: &str = "GiGridLevelEntityData";
+const GRIDS_AT: usize = 40;
+const GRID_SIZE: usize = 48;
+const GRID_PLACES_AT: usize = 16;
+const GRID_MORE_AT: usize = 48;
+const GRID_NAMES_AT: usize = 24;
+const GRID_NAMES_SIZE: usize = 40;
+const SETTING: &str = "GetTweakableEntityData";
+/// Beside the level's things, it has these for all of them.
+const FOR_ALL: [&str; 3] = ["EffectSystemComponent", "PhysicsCategoryPresetData", "UnlockLevelData"];
+const SCENERY: &str = "StaticModelGroupEntityData";
+const SKY: &str = "VisualEnvironmentReferenceObjectData";
+/// Of a map's main sky. What changes the view for a moment, such as smoke, has
+/// a higher one.
+const SKY_PRIORITY: i32 = 750;
+const SPAWN: &str = "AlternateSpawnEntityData";
+const INTERFACE: &str = "InterfaceDescriptorData";
+const WORLD: &str = "SubWorldReferenceObjectData";
+/// Where an object has its number, whose low 25 bits no other listed object of
+/// its file may have.
+const NUMBER_AT: usize = 24;
+const AREA_NUMBERS: u32 = 0x0150_0000;
+/// The stock map's folder as its worlds are named. A new map's takes its place.
+const WORLDS: &str = "Season01/Game/Levels/MP_Ridge";
+/// Where a file lists its wires, and the size of one.
+const WIRES: [(usize, usize); 3] = [(40, 32), (LINKS_AT, LINK_SIZE), (64, 32)];
+const NAME_AT: usize = 24;
+const INTERFACE_AT: usize = 32;
+pub(super) const LINKS_AT: usize = 48;
+pub(super) const LINK_SIZE: usize = 24;
+pub(super) const LINK_KIND_AT: usize = 2 * POINTER_SIZE;
+const OBJECTS_AT: usize = 72;
+const FOR_ALL_AT: usize = 120;
+/// From a base to each of its spawn points.
+const HAS_SPAWN: [u8; 8] = [0, 0, 0, 0, 0x81, 0x36, 0xa8, 0x92];
+const TRANSFORM_AT: usize = 32;
+const ROW_SIZE: usize = 16;
+const TRANSFORM_SIZE: usize = 4 * ROW_SIZE;
+const SPAWN_NUMBER_AT: usize = 96;
+/// What the game's own spawn points have when they have no number.
+const NO_NUMBER: f32 = -1.0;
+/// From the rules to where the deploy screen is seen from.
+const HAS_VIEW: [u8; 8] = [0, 0, 0, 0, 0x83, 0x8c, 0xc2, 0x69];
+const VIEW: &str = "WorldLocatorEntityData";
+/// The fields of a mode's interface that say where the cameras of the round's
+/// scenes are, by their ids.
+const SCENE_CAMERAS: [[u8; 4]; 4] = [[0xc6, 0xbd, 0xb9, 0xe9], [0xc7, 0xbd, 0xb9, 0xe9], [0xc8, 0xbd, 0xb9, 0xe9], [0xc9, 0xbd, 0xb9, 0xe9]];
+const FIELDS_AT: usize = 24;
+const FIELD_SIZE: usize = 56;
+const FIELD_VALUE_AT: usize = 24;
+const FIELD_ID_AT: usize = 52;
+/// How far the deploy screen is seen from, for each metre to the map's corner.
+/// The game's maps have about this too.
+const VIEW_DISTANCE: f32 = 1.2;
+/// In metres, for small maps.
+const NEAREST_VIEW: f32 = 150.0;
+/// In metres.
+const BETWEEN_SPAWNS: f32 = 4.0;
+/// So that nobody starts inside the ground.
+const ABOVE: f32 = 0.2;
+
+/// One of the map's own files.
+pub struct World {
+    /// The last part of its path, in small letters, as the stock map has it.
+    pub name: String,
+    pub file: Vec<u8>,
+}
+
+#[derive(Default)]
+pub struct Worlds {
+    pub all: Vec<World>,
+    /// What became of the objects that were taken over: the file and id that
+    /// each had, and has now.
+    pub moved: HashMap<(Guid, Guid), (Guid, Guid)>,
+    /// The ids of the objects in the level that place its areas.
+    pub areas: Vec<(Guid, Guid)>,
+}
+
+impl Worlds {
+    /// Put the plan's areas in the level, as it has the gameplay's world.
+    fn place_areas(&mut self, plan: &Plan) -> Result<()> {
+        let level = &mut self.all[0];
+        let mut file = Draft::parse(&level.file)?;
+        for (number, area) in plan.areas.iter().enumerate() {
+            let id = id_of(&format!("{}/place {}", plan.name, area.name));
+            let new = file.copy(world(&file, GAMEPLAY)?, id)?;
+            let path = Row { data: vec![0; POINTER_SIZE], links: vec![(0, Link::Text(format!("{WORLDS}/{}", area.name)))] };
+            file.put_row(file.field(new, "BundleName")?, &path)?;
+            // each object that a world lists has a number of its own
+            file.put(file.at(new)? + NUMBER_AT, &(AREA_NUMBERS + number as u32).to_le_bytes())?;
+            let row = file.grow(file.at(0)? + OBJECTS_AT, 1, POINTER_SIZE)?;
+            file.point(row, file.at(new)?)?;
+            self.areas.push((file.guid(), id));
+        }
+        level.file = file.to_bytes();
+        Ok(())
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = &[u8]> {
+        self.all.iter().map(|world| world.file.as_slice())
+    }
+}
+
+/// A link between two objects, by their numbers in a list.
+pub(super) struct Linked {
+    pub from: usize,
+    pub to: usize,
+    pub kind: [u8; POINTER_SIZE],
+}
+
+/// A world that is being made, like `main` of the stock map.
+struct Draw<'a> {
+    name: String,
+    main: &'a Draft,
+    placed: Vec<(&'a Draft, usize)>,
+    /// Between objects that are placed.
+    links: Vec<Linked>,
+    for_all: Vec<(&'a Draft, usize)>,
+    /// A spawn point to make new ones like.
+    spawn: Option<(&'a Draft, usize)>,
+    bases: &'a [Base],
+    /// What the map's things take up.
+    reach: Bounds,
+}
+
+/// `scenery` is a level file that has only the scenery of the new one, and
+/// `reach` is what the map's things take up.
+pub fn write(files: &Files, plan: &Plan, reach: Bounds, scenery: &Draft, sky: (Guid, Guid)) -> Result<Worlds> {
+    let mode = plan.mode.file();
+    let mut out = Worlds::default();
+
+    let for_levels = files.open(&format!("{FOLDER}/default_schematic"))?;
+    let environment = find(scenery, SKY)?;
+    let old_sky = scenery.imported(scenery.field(environment, "Blueprint")?).ok_or_else(|| Error::new("the sky has no file"))?;
+    let mut placed = vec![(scenery, environment), (scenery, world(scenery, GAMEPLAY)?)];
+    if !plan.objects.is_empty() {
+        placed.insert(0, (scenery, find(scenery, SCENERY)?));
+    }
+    placed.extend(placing(files, &for_levels, &LEVEL_FILES));
+    for system in SYSTEMS {
+        placed.push((scenery, find(scenery, system)?));
+    }
+    let sea = plan.sea.as_ref().map_or(Ok(sea::Sea::default()), |sea| sea::make(files, sea))?;
+    let first = placed.len();
+    let links = sea.links.iter().map(|link| Linked { from: first + link.from, to: first + link.to, kind: link.kind }).collect();
+    placed.extend(sea.objects.iter().map(|(file, object)| (file, *object)));
+    let light = light_grid(files)?;
+    placed.push((&light, find(&light, LIGHT_GRID)?));
+    let for_all = (0..scenery.len()).filter(|&object| FOR_ALL.iter().any(|kind| is_a(scenery, object, kind))).map(|object| (scenery, object)).collect();
+    let level = Draw { name: LIKE.to_owned(), main: scenery, placed, links, for_all, spawn: None, bases: &[], reach };
+    level.write(files, plan, &[(old_sky, Some(sky))], &mut out)?;
+    out.place_areas(plan)?;
+
+    let gameplay = files.open(&format!("{FOLDER}/{GAMEPLAY}"))?;
+    let logic = files.open(&format!("{FOLDER}/gameplay_global_schematic"))?;
+    let mut placed = vec![(&gameplay, world(&gameplay, mode)?)];
+    placed.extend((1..logic.len()).map(|object| (&logic, object)));
+    Draw { name: GAMEPLAY.to_owned(), main: &gameplay, placed, links: Vec::new(), for_all: Vec::new(), spawn: None, bases: &[], reach }.write(files, plan, &[], &mut out)?;
+
+    let rules = files.open(&format!("{FOLDER}/{mode}"))?;
+    let layers = layers(files, &rules)?;
+    let mut placed = Vec::new();
+    for layer in &layers {
+        let is_base = |object: &usize| files.placed(layer, *object) == Some(BASE);
+        // some modes give a team several bases in its layer
+        let first_base = (1..layer.len()).find(is_base);
+        let own = placing(files, layer, &RULE_FILES).into_iter().filter(|(_, object)| !is_base(object) || Some(*object) == first_base);
+        placed.extend(own.chain((1..layer.len()).filter(|&object| is_a(layer, object, SETTING)).map(|object| (layer, object))));
+    }
+    placed.push(linked(&rules, &layers, HAS_VIEW, VIEW)?);
+    let spawn = layers.iter().find_map(|layer| Some((layer, find(layer, SPAWN).ok()?)));
+    if spawn.is_none() {
+        return Err(Error::new("the rules have no spawn points"));
+    }
+    Draw { name: mode.to_owned(), main: &rules, placed, links: Vec::new(), for_all: Vec::new(), spawn, bases: &plan.bases, reach }.write(files, plan, &[], &mut out)?;
+    Ok(out)
+}
+
+/// A level of the game's whose only grid of light is its empty one.
+fn light_grid(files: &Files) -> Result<Draft> {
+    let mut level = files.open(LIGHT_LIKE)?;
+    let grid = level.at(find(&level, LIGHT_GRID)?)?;
+    let (start, count) = level.list(grid + GRIDS_AT)?;
+    let empty = (0..count).find(|row| level.list(start + GRID_SIZE * row + GRID_PLACES_AT).map_or(0, |(_, places)| places) == 0).ok_or_else(|| Error::new("the game's level has no empty grid of light"))?;
+    // another object has more about each grid, in the same order
+    let more = level.target(grid + GRID_MORE_AT).ok_or_else(|| Error::new("the grid of light lacks its other half"))? + GRID_NAMES_AT;
+    for (list, size) in [(grid + GRIDS_AT, GRID_SIZE), (more, GRID_NAMES_SIZE)] {
+        let (start, rows) = level.list(list)?;
+        if rows != count {
+            return Err(Error::new("the two halves of the grids of light do not match"));
+        }
+        level.keep_rows(list, size, &|_, row| row == start + size * empty)?;
+    }
+    Ok(level)
+}
+
+impl Draw<'_> {
+    fn write(self, files: &Files, plan: &Plan, replaced: &[((Guid, Guid), Option<(Guid, Guid)>)], out: &mut Worlds) -> Result<()> {
+        let main = self.main;
+        let bases: Vec<usize> = (0..self.placed.len()).filter(|&i| files.placed(self.placed[i].0, self.placed[i].1) == Some(BASE)).map(|i| i + 1).collect();
+        if bases.len() != self.bases.len() {
+            return Err(Error::new(format!("{} has {} bases, and the plan {}", self.name, bases.len(), self.bases.len())));
+        }
+        let interface = find(main, INTERFACE)?;
+        let all = with_parts(self.placed.iter().chain(&self.for_all).copied().chain([(main, interface)]).collect())?;
+        let taken = all.len();
+        let first_spawn = 1 + taken;
+        let spawns: usize = self.bases.iter().map(|base| base.spawns).sum();
+        let sources = all.into_iter().chain(self.spawn.into_iter().cycle().take(spawns));
+        let ids = ordered_ids((0..taken + spawns).map(|i| format!("{}/{}/object {i}", plan.name, self.name)));
+        let picks: Vec<Pick> = sources.zip(ids).map(|((from, object), id)| Pick { from, object, guid: Some(id) }).collect();
+
+        let mut file = NewFile::new(main.guid());
+        let kind = main.kind(0).ok_or_else(|| Error::new("a world has no type"))?;
+        let size = main.size(0)?;
+        let class = Class { kind: Kind { name: &kind.name, signature: main.signature(0)? }, size, alignment: kind.alignment };
+        file.add(class, main.object_guid(0));
+        let mut assembly = Assembly::default();
+        assembly.replaced.extend(replaced.iter().copied());
+        assembly.add_all(&mut file, 1, &picks)?;
+        for pick in &picks[..taken] {
+            if let (Some(old), Some(new)) = (pick.from.object_guid(pick.object), pick.guid) {
+                out.moved.insert((pick.from.guid(), old), (main.guid(), new));
+            }
+        }
+
+        let mut links = self.spawn_points(&mut file, &bases, first_spawn);
+        // the world itself is the first object of its file
+        links.extend(self.links.iter().map(|link| linked_row(link.from + 1, link.to + 1, &link.kind)));
+        let at = main.at(0)?;
+        let reference = |number: usize| Row { data: vec![0; POINTER_SIZE], links: vec![(0, Link::Object(number))] };
+        let mut written = vec![INTERFACE_AT, OBJECTS_AT];
+        file.link(0, INTERFACE_AT, Link::Object(self.placed.len() + self.for_all.len() + 1));
+        for (field, wire_size) in WIRES {
+            let mut rows = assembly.wires(main, at + field, wire_size)?;
+            if field == LINKS_AT {
+                rows.extend(links.iter().cloned());
+            }
+            file.link(0, field, Link::Rows(described(main, at + field)?, rows));
+            written.push(field);
+        }
+        // the game makes an entity of each listed object, and crashes on spawn
+        // points, which are only linked
+        let mut objects = Vec::new();
+        for (i, &(from, object)) in self.placed.iter().enumerate() {
+            if is_listed(from, object)? {
+                objects.push(reference(i + 1));
+            }
+        }
+        file.link(0, OBJECTS_AT, Link::Rows(described(main, at + OBJECTS_AT)?, objects));
+        if !self.for_all.is_empty() {
+            let for_all = (1..=self.for_all.len()).map(|i| reference(self.placed.len() + i)).collect();
+            file.link(0, FOR_ALL_AT, Link::Rows(described(main, at + FOR_ALL_AT)?, for_all));
+            written.push(FOR_ALL_AT);
+        }
+        // the rest is the same for all maps, such as how large the world is
+        for field in (NAME_AT..size).step_by(POINTER_SIZE).filter(|field| !written.contains(field)) {
+            match assembly.link_at(main, at + field)? {
+                Some(link) => file.link(0, field, link),
+                None => file.put(0, field, main.read(at + field, POINTER_SIZE)?),
+            }
+        }
+        let mut file = Draft::parse(&file.to_bytes()?)?;
+        self.look_down(&mut file)?;
+        if let Ok(sky) = find(&file, SKY) {
+            let priority = file.field(sky, "Priority")?;
+            file.put(priority, &SKY_PRIORITY.to_le_bytes())?;
+        }
+        out.all.push(World { name: self.name, file: file.to_bytes() });
+        Ok(())
+    }
+
+    /// Put the deploy screen's view, and the cameras of the round's scenes, above
+    /// the map. They look the way the deploy view does on the stock map.
+    fn look_down(&self, file: &mut Draft) -> Result<()> {
+        let Some(view) = (0..file.len()).find(|&object| is_a(file, object, VIEW)) else { return Ok(()) };
+        let view = file.at(view)? + TRANSFORM_AT;
+        let middle = (self.reach.low + self.reach.high) / 2.0;
+        let reach = ((self.reach.high - self.reach.low) / 2.0).with_y(0.0).length();
+        let back: [f32; 4] = bytemuck::pod_read_unaligned(file.read(view + 2 * ROW_SIZE, ROW_SIZE)?);
+        let at = middle + Vec3::from_slice(&back) * (VIEW_DISTANCE * reach).max(NEAREST_VIEW);
+        file.put(view + 3 * ROW_SIZE, bytemuck::bytes_of(&at.to_array()))?;
+
+        let camera = file.read(view, TRANSFORM_SIZE)?.to_vec();
+        let interface = find(file, INTERFACE)?;
+        let (start, count) = file.list(file.at(interface)? + FIELDS_AT)?;
+        for id in SCENE_CAMERAS {
+            let row = (0..count).map(|row| start + FIELD_SIZE * row).find(|row| file.read(row + FIELD_ID_AT, id.len()).is_ok_and(|known| known == id));
+            let value = row.and_then(|row| file.target(row + FIELD_VALUE_AT)).ok_or_else(|| Error::new("the mode has no such camera"))?;
+            file.put(value, &camera)?;
+        }
+        Ok(())
+    }
+
+    /// Put the bases and their spawn points in place, and link them.
+    fn spawn_points(&self, file: &mut NewFile, bases: &[usize], first: usize) -> Vec<Row> {
+        let mut links = Vec::new();
+        for (&number, base) in bases.iter().zip(self.bases) {
+            file.put(number, TRANSFORM_AT, bytemuck::bytes_of(&transform(Vec3::from(base.at))));
+            for at in spawn_places(base) {
+                let spawn = first + links.len();
+                file.put(spawn, TRANSFORM_AT, bytemuck::bytes_of(&transform(at)));
+                file.put(spawn, SPAWN_NUMBER_AT, &NO_NUMBER.to_le_bytes());
+                links.push(linked_row(number, spawn, &HAS_SPAWN));
+            }
+        }
+        links
+    }
+}
+
+/// The objects of a layer that place one of these files.
+fn placing<'a>(files: &Files, layer: &'a Draft, names: &[&str]) -> Vec<(&'a Draft, usize)> {
+    (1..layer.len()).filter(|&object| files.placed(layer, object).is_some_and(|name| names.contains(&name))).map(|object| (layer, object)).collect()
+}
+
+/// The object that puts another world inside of this one.
+fn world(file: &Draft, name: &str) -> Result<usize> {
+    let is_it = |&object: &usize| {
+        let path = file.field(object, "BundleName").ok().and_then(|at| file.text(file.target(at)?).ok());
+        is_a(file, object, WORLD) && path.is_some_and(|path| path.rsplit('/').next().is_some_and(|last| last.eq_ignore_ascii_case(name)))
+    };
+    (0..file.len()).find(is_it).ok_or_else(|| Error::new(format!("there is no world {name}")))
+}
+
+/// All layers with things for the rules, those of the first team first.
+fn layers(files: &Files, rules: &Draft) -> Result<Vec<Draft>> {
+    let mut paths: Vec<&str> = rules.needs().filter_map(|(file, _)| files.path(file)).filter(|path| path.starts_with(FOLDER)).collect();
+    paths.sort();
+    paths.dedup();
+    let layers = paths.into_iter().map(|path| files.open(path)).collect::<Result<Vec<_>>>()?;
+    Ok(layers.into_iter().filter(|layer| is_a(layer, 0, "LayerData")).collect())
+}
+
+/// Whether a file has an object in its list of those that become entities.
+fn is_listed(file: &Draft, object: usize) -> Result<bool> {
+    let list = file.at(0)? + OBJECTS_AT;
+    if file.target(list).is_none() {
+        return Ok(false);
+    }
+    let (start, count) = file.list(list)?;
+    let place = file.at(object)?;
+    Ok((0..count).any(|row| file.target(start + POINTER_SIZE * row) == Some(place)))
+}
+
+/// What the rules are linked to in this way.
+fn linked<'a>(rules: &Draft, layers: &'a [Draft], link: [u8; 8], kind: &str) -> Result<(&'a Draft, usize)> {
+    let (start, count) = rules.list(rules.at(0)? + LINKS_AT)?;
+    for at in (0..count).map(|row| start + LINK_SIZE * row) {
+        if rules.read(at + 2 * POINTER_SIZE, link.len())? != link {
+            continue;
+        }
+        let Some((file, id)) = rules.imported(at + POINTER_SIZE) else { continue };
+        let Some(layer) = layers.iter().find(|layer| layer.guid() == file) else { continue };
+        if let Some(object) = (1..layer.len()).find(|&object| layer.object_guid(object) == Some(id) && is_a(layer, object, kind)) {
+            return Ok((layer, object));
+        }
+    }
+    Err(Error::new(format!("the rules have no {kind}")))
+}
+
+fn find(file: &Draft, kind: &str) -> Result<usize> {
+    (0..file.len()).find(|&object| is_a(file, object, kind)).ok_or_else(|| Error::new(format!("there is no {kind}")))
+}
+
+/// These objects, then all that they are made of, each once.
+fn with_parts(objects: Vec<(&Draft, usize)>) -> Result<Vec<(&Draft, usize)>> {
+    let mut out = objects.clone();
+    for (file, object) in objects {
+        for part in Assembly::parts(file, object)? {
+            if !out.iter().any(|known| std::ptr::eq(known.0, file) && known.1 == part) {
+                out.push((file, part));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The row of a world that links two of its objects.
+fn linked_row(from: usize, to: usize, kind: &[u8; POINTER_SIZE]) -> Row {
+    Row { data: [[0; LINK_KIND_AT].as_slice(), kind].concat(), links: vec![(0, Link::Object(from)), (POINTER_SIZE, Link::Object(to))] }
+}
+
+fn described(file: &Draft, field: usize) -> Result<List> {
+    let (list, _) = list_at(file, file.list(field)?.0)?.ok_or_else(|| Error::new("a world's list is empty"))?;
+    Ok(list)
+}
+
+fn transform(at: Vec3) -> [[f32; 4]; 4] {
+    [Vec3::X, Vec3::Y, Vec3::Z, at].map(|row| row.extend(0.0).to_array())
+}
+
+/// Rows of spawn points around the middle of a base.
+fn spawn_places(base: &Base) -> Vec<Vec3> {
+    let across = (base.spawns as f32).sqrt().ceil() as usize;
+    let deep = base.spawns.div_ceil(across);
+    let step = |i: usize, count: usize| (i as f32 - (count - 1) as f32 / 2.0) * BETWEEN_SPAWNS;
+    (0..base.spawns).map(|i| Vec3::from(base.at) + Vec3::new(step(i % across, across), ABOVE, step(i / across, deep))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_points_are_apart_and_around_the_middle_of_their_base() {
+        let middle = Vec3::new(10.0, 50.0, -20.0);
+        for spawns in [1, 5, 16] {
+            let places = spawn_places(&Base { at: middle.to_array(), spawns });
+            assert_eq!(places.len(), spawns);
+            for (i, a) in places.iter().enumerate() {
+                assert!(places[i + 1..].iter().all(|b| a.distance(*b) >= BETWEEN_SPAWNS), "{spawns} spawns");
+                assert!(a.distance(middle) < BETWEEN_SPAWNS * spawns as f32, "{spawns} spawns");
+            }
+        }
+    }
+}

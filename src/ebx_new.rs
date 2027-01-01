@@ -38,6 +38,11 @@ impl Kind {
     }
 }
 
+/// A type written as a value: its number in the file, moved up, and this.
+pub(crate) const NAMED_TYPE: u64 = 2;
+/// Or its flags, with all of these.
+pub(crate) const PLAIN_TYPE: u64 = 0xffff_ffff_8000_0000;
+
 /// A type that objects can have.
 #[derive(Clone, Copy)]
 pub struct Class {
@@ -68,6 +73,26 @@ pub enum Link {
     Text(String),
     Empty,
     Rows(List, Vec<Row>),
+    /// A type, as a value.
+    Type(TypeOf),
+    /// A value on its own, whose type is said beside the reference to it.
+    Boxed(Box<Boxed>),
+}
+
+/// A type of the game's by its name, or a plain one by its flags.
+#[derive(Clone, Copy)]
+pub enum TypeOf {
+    Named(Guid),
+    Plain(u16),
+}
+
+#[derive(Clone)]
+pub struct Boxed {
+    pub hash: u32,
+    pub flags: u16,
+    pub kind: Option<Kind>,
+    pub alignment: usize,
+    pub value: Row,
 }
 
 /// One row of a list: its bytes, and what in it leads elsewhere.
@@ -88,11 +113,15 @@ struct Object {
 pub struct NewFile {
     guid: Guid,
     objects: Vec<Object>,
+    /// Types that the file has inside others, which it has to name too.
+    declared: Vec<Kind>,
+    /// The same, for types without a signature.
+    declared_values: Vec<Guid>,
 }
 
 impl NewFile {
     pub fn new(guid: Guid) -> NewFile {
-        NewFile { guid, objects: Vec::new() }
+        NewFile { guid, objects: Vec::new(), declared: Vec::new(), declared_values: Vec::new() }
     }
 
     /// Add an object; returns its number.
@@ -103,12 +132,23 @@ impl NewFile {
         self.objects.len() - 1
     }
 
+    /// Name a type that some object has inside.
+    pub fn declare(&mut self, kind: Kind) {
+        self.declared.push(kind);
+    }
+
+    pub fn declare_value(&mut self, guid: Guid) {
+        self.declared_values.push(guid);
+    }
+
     pub fn put(&mut self, object: usize, at: usize, value: &[u8]) {
         self.objects[object].data[at..at + value.len()].copy_from_slice(value);
     }
 
     pub fn link(&mut self, object: usize, at: usize, link: Link) {
-        self.objects[object].links.push((at, link));
+        let links = &mut self.objects[object].links;
+        links.retain(|(known, _)| *known != at);
+        links.push((at, link));
     }
 
     /// The files it refers to, each once, in the order of their ids.
@@ -118,6 +158,7 @@ impl NewFile {
                 match link {
                     Link::Import(file, object) => out.push((*file, *object)),
                     Link::Rows(_, rows) => rows.iter().for_each(|row| collect(&row.links, out)),
+                    Link::Boxed(boxed) => collect(&boxed.value.links, out),
                     _ => {}
                 }
             }
@@ -146,6 +187,12 @@ struct Layout {
     import_offsets: Vec<u32>,
     lists: Vec<ListInfo>,
     texts: Vec<(usize, String)>,
+    /// Values that are still to be written, and what refers to them.
+    waiting: Vec<(usize, Boxed)>,
+    boxed: Vec<ListInfo>,
+    type_offsets: Vec<u32>,
+    /// Types written as values, and where.
+    type_values: Vec<(usize, Guid)>,
     empty: usize,
 }
 
@@ -169,6 +216,10 @@ impl Layout {
         let exported = file.objects.iter().take_while(|o| o.guid.is_some()).count();
         if file.objects[exported..].iter().any(|o| o.guid.is_some()) {
             return Err(Error::new("objects with an id must come first"));
+        }
+        // the game looks at the main object, then searches the others by id
+        if exported > 1 && !file.objects[1..exported].is_sorted_by_key(|o| o.guid) {
+            return Err(Error::new("objects must be in the order of their ids"));
         }
         for object in &file.objects {
             let kind = self.kind(&object.class.kind)?;
@@ -195,8 +246,19 @@ impl Layout {
                 self.link(self.objects[number] as usize + at, link)?;
             }
         }
+        let mut boxed_at = self.body.len();
+        if !self.waiting.is_empty() {
+            self.align(REGION_ALIGNMENT);
+            boxed_at = self.body.len();
+            for (at, boxed) in std::mem::take(&mut self.waiting) {
+                self.write_boxed(at, &boxed)?;
+            }
+        }
         self.align(TEXT_ALIGNMENT);
         let texts_at = self.body.len();
+        if self.boxed.is_empty() {
+            boxed_at = texts_at;
+        }
         // objects' own text comes before the text in their lists, each once
         let (own, listed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.texts).into_iter().partition(|(at, _)| *at < lists_at);
         let mut places = std::collections::HashMap::new();
@@ -207,13 +269,30 @@ impl Layout {
             }
             let place = self.body.len();
             self.point(at, place)?;
-            self.body.extend(text.as_bytes());
+            self.body.extend(crate::bytes::from_text(&text));
             self.body.push(0);
             places.insert(text, place);
         }
+        for kind in &file.declared {
+            self.kind(kind)?;
+        }
+        // types that are only values come last, and have no signature
+        for (at, guid) in std::mem::take(&mut self.type_values) {
+            let number = self.kinds.iter().position(|known| *known == guid).unwrap_or_else(|| {
+                self.kinds.push(guid);
+                self.kinds.len() - 1
+            });
+            self.write_type(at, (number as u64) << 2 | NAMED_TYPE)?;
+        }
+        for guid in &file.declared_values {
+            if !self.kinds.contains(guid) {
+                self.kinds.push(*guid);
+            }
+        }
         self.pointers.sort();
         self.import_offsets.sort();
-        let regions = [lists_at as u32, texts_at as u32, texts_at as u32, 0];
+        self.type_offsets.sort();
+        let regions = [lists_at as u32, boxed_at as u32, texts_at as u32, 0];
         let draft = Draft::from_parts(
             file.guid,
             self.body,
@@ -222,7 +301,7 @@ impl Layout {
             (self.pointers, self.resources),
             (self.imports, self.import_offsets),
             regions,
-            self.lists,
+            (self.lists, self.boxed, self.type_offsets),
         );
         Ok(draft.to_bytes())
     }
@@ -258,7 +337,32 @@ impl Layout {
             }
             Link::Empty => self.point(at, self.empty),
             Link::Rows(list, rows) => self.rows(at, list, rows),
+            Link::Type(TypeOf::Named(guid)) => {
+                self.type_values.push((at, *guid));
+                Ok(())
+            }
+            Link::Type(TypeOf::Plain(flags)) => self.write_type(at, PLAIN_TYPE | *flags as u64),
+            Link::Boxed(boxed) => {
+                self.waiting.push((at, (**boxed).clone()));
+                Ok(())
+            }
         }
+    }
+
+    fn write_type(&mut self, at: usize, word: u64) -> Result<()> {
+        self.body[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        self.type_offsets.push(at as u32);
+        Ok(())
+    }
+
+    fn write_boxed(&mut self, at: usize, boxed: &Boxed) -> Result<()> {
+        self.align(boxed.alignment);
+        let place = self.body.len();
+        self.body.extend(&boxed.value.data);
+        self.point(at, place)?;
+        let kind = boxed.kind.as_ref().map(|kind| self.kind(kind)).transpose()?;
+        self.boxed.push(ListInfo { at: place as u32, count: 1, rest: description(boxed.hash, boxed.flags, kind) });
+        boxed.value.links.iter().try_for_each(|(offset, link)| self.link(place + offset, link))
     }
 
     fn rows(&mut self, at: usize, list: &List, rows: &[Row]) -> Result<()> {
@@ -271,11 +375,7 @@ impl Layout {
         self.point(at, start)?;
         let kind = list.kind.as_ref().map(|kind| self.kind(kind)).transpose()?;
         list.inside.as_ref().map(|kind| self.kind(kind)).transpose()?;
-        let mut rest = [0; 8];
-        rest[..4].copy_from_slice(&list.hash.to_le_bytes());
-        rest[4..6].copy_from_slice(&list.flags.to_le_bytes());
-        rest[6..].copy_from_slice(&kind.map_or(NO_TYPE, |k| k as u16).to_le_bytes());
-        self.lists.push(ListInfo { at: start as u32, count: rows.len() as u32, rest });
+        self.lists.push(ListInfo { at: start as u32, count: rows.len() as u32, rest: description(list.hash, list.flags, kind) });
         let places: Vec<usize> = rows
             .iter()
             .map(|row| {
@@ -288,4 +388,13 @@ impl Layout {
         }
         Ok(())
     }
+}
+
+/// How a file describes a list or a boxed value: a hash, flags, and its type.
+fn description(hash: u32, flags: u16, kind: Option<usize>) -> [u8; 8] {
+    let mut out = [0; 8];
+    out[..4].copy_from_slice(&hash.to_le_bytes());
+    out[4..6].copy_from_slice(&flags.to_le_bytes());
+    out[6..].copy_from_slice(&kind.map_or(NO_TYPE, |kind| kind as u16).to_le_bytes());
+    out
 }

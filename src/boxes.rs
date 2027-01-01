@@ -28,6 +28,16 @@ impl Bounds {
         points.into_iter().fold(Bounds::NOTHING, |b, p| Bounds { low: b.low.min(p), high: b.high.max(p) })
     }
 
+    /// The box around this and another one.
+    pub fn with(&self, other: &Bounds) -> Bounds {
+        Bounds { low: self.low.min(other.low), high: self.high.max(other.high) }
+    }
+
+    pub fn corners(&self) -> [Vec3; 8] {
+        let ends = [self.low, self.high];
+        std::array::from_fn(|i| Vec3::new(ends[i & 1].x, ends[i >> 1 & 1].y, ends[i >> 2].z))
+    }
+
     fn of(all: &[Bounds]) -> Bounds {
         all.iter().fold(Bounds::NOTHING, |b, o| Bounds { low: b.low.min(o.low), high: b.high.max(o.high) })
     }

@@ -26,6 +26,8 @@ pub struct Type {
     #[serde(default)]
     pub size: usize,
     #[serde(default)]
+    pub alignment: usize,
+    #[serde(default)]
     flags: Vec<String>,
     #[serde(default)]
     fields: Vec<Field>,

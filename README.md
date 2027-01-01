@@ -93,6 +93,38 @@ the size of the texture it replaces, and works for BC3 and BC7 textures with one
 Limits: bounded to what is installed, so voice clips of other languages are
 missing. Animations, physics, shaders, fonts and SVG images show as bytes.
 
+## Making a map
+
+A map is a plan in JSON: its name, mode, sun, a base for each team, and the
+objects that stand on it. [`maps/empty/map.json`](maps/empty/map.json) is one
+box in open air.
+
+```sh
+cargo run --release --bin bf2042-map -- maps/empty/map.json
+cargo run --release --bin bf2042-overlays
+```
+
+- `name` is `MP_` and five letters. `mode` is `ConquestSmall0` or `Conquest0`.
+- An object's `shape` is a `box` (width, height and depth in metres) or a
+  `model`, a `.glb` file beside the plan that `height` can scale. `picture` is
+  a PNG for its surface.
+- `places` says where it stands, and `turn` how many degrees it is turned.
+- `sea` has the `level` of the water in metres, and may have a `dry` place for
+  rooms below it: the lowest x and z, and the highest.
+- `sky` is a `.hdr` scan of a whole sky beside the plan, 8192 by 4096 at most,
+  and `sun` should be as high as the sun in it. The one of `maps/empty` is
+  [Kloofendal 48d Partly Cloudy](https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky)
+  by Greg Zaal and Jarod Guest, CC0. It is too large to be here: save its 8K
+  HDR as `maps/empty/sky.hdr`.
+
+The level is written from nothing. With it come only files that every stock
+map loads for a match, and the game's compiled shaders, animations and
+materials, which cannot be made anew. There is no ground and there are no
+flags yet, and the menu shows a stock map's picture.
+
+`cargo run --release --example check_writer` takes every data file of the game
+apart, writes it again, and checks that it says the same.
+
 ## Licence
 
 AGPL-3.0. No files of the game are included: everything is read from your own copy.

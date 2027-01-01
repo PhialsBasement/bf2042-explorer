@@ -159,7 +159,7 @@ impl Draft {
         (pointers, resources): (Vec<u32>, Vec<u32>),
         (imports, import_offsets): (Vec<(Guid, Guid)>, Vec<u32>),
         regions: [u32; 4],
-        lists: Vec<ListInfo>,
+        (lists, boxed, type_offsets): (Vec<ListInfo>, Vec<ListInfo>, Vec<u32>),
     ) -> Draft {
         Draft {
             form: *b"EBX\0",
@@ -173,10 +173,10 @@ impl Draft {
             resources,
             imports,
             import_offsets,
-            type_offsets: Vec::new(),
+            type_offsets,
             regions,
             lists,
-            boxed: Vec::new(),
+            boxed,
         }
     }
 
@@ -281,6 +281,45 @@ impl Draft {
         Ok((Mat3::from_cols(row(0)?, row(1)?, row(2)?), row(3)?))
     }
 
+    /// The signature of an object's type, as this file has it.
+    pub fn signature(&self, object: usize) -> Result<u32> {
+        let number = bytes::u64_le(&self.body, self.at(object)?)? as usize;
+        self.signatures.get(number).copied().ok_or_else(|| Error::new("an object has no type"))
+    }
+
+    /// A type by its number in this file, and that type's signature.
+    pub fn type_at(&self, number: usize) -> Option<(Guid, u32)> {
+        Some((*self.kinds.get(number)?, *self.signatures.get(number)?))
+    }
+
+    /// Whether a type's number in this file is written here.
+    pub fn is_type_at(&self, at: usize) -> bool {
+        self.type_offsets.contains(&(at as u32))
+    }
+
+    /// How many types the file names. Those that are only values have no
+    /// signature and come last.
+    pub fn type_count(&self) -> usize {
+        self.kinds.len()
+    }
+
+    /// The ids of all types that the file names, also of those that are values.
+    pub fn type_ids(&self) -> &[Guid] {
+        &self.kinds
+    }
+
+    pub fn type_guid(&self, number: usize) -> Option<Guid> {
+        self.kinds.get(number).copied()
+    }
+
+    pub fn resource_at(&self, at: usize) -> bool {
+        self.resources.binary_search(&(at as u32)).is_ok()
+    }
+
+    pub fn text(&self, at: usize) -> Result<String> {
+        bytes::text(&self.body, at)
+    }
+
     /// What a pointer points at.
     pub fn target(&self, at: usize) -> Option<usize> {
         self.pointers.binary_search(&(at as u32)).ok()?;
@@ -380,6 +419,71 @@ impl Draft {
         Ok(place)
     }
 
+    /// Take rows out of a list. The space they had stays behind, unused.
+    pub fn keep_rows(&mut self, field: usize, row_size: usize, keep: &dyn Fn(&Draft, usize) -> bool) -> Result<()> {
+        let (start, count) = self.list(field)?;
+        let kept: Vec<usize> = (0..count).map(|row| start + row * row_size).filter(|&at| keep(self, at)).collect();
+        if kept.len() == count {
+            return Ok(());
+        }
+        let old = self.clone();
+        let end = start + count * row_size;
+        self.put(start, &vec![0; end - start])?;
+        let inside = |at: &u32| (start..end).contains(&(*at as usize));
+        for rows in [&mut self.pointers, &mut self.import_offsets, &mut self.resources, &mut self.type_offsets] {
+            rows.retain(|at| !inside(at));
+        }
+        for (row, from) in kept.iter().copied().enumerate() {
+            let to = start + row * row_size;
+            self.put(to, old.read(from, row_size)?)?;
+            let moved = |rows: &[u32]| -> Vec<u32> {
+                rows.iter().filter(|&&at| (from..from + row_size).contains(&(at as usize))).map(|at| at - from as u32 + to as u32).collect()
+            };
+            for at in moved(&old.pointers) {
+                let place = at as usize - to + from;
+                let target = old.target(place).ok_or_else(|| Error::new("a pointer leads nowhere"))?;
+                self.point(at as usize, target)?;
+            }
+            for (rows, known) in [(&mut self.import_offsets, &old.import_offsets), (&mut self.resources, &old.resources), (&mut self.type_offsets, &old.type_offsets)] {
+                moved(known).into_iter().for_each(|at| insert_sorted(rows, at));
+            }
+        }
+        let total = kept.len() as u32;
+        self.put(start - COUNT_SIZE, &total.to_le_bytes())?;
+        self.lists.iter_mut().filter(|l| l.at as usize == start).for_each(|info| info.count = total);
+        Ok(())
+    }
+
+    /// Clear all references to files that `is_there` does not have, and forget
+    /// files that nothing refers to any more.
+    pub fn forget_files(&mut self, is_there: &dyn Fn(&Guid) -> bool) -> Result<()> {
+        for at in self.references() {
+            if self.imported(at).is_some_and(|(file, _)| !is_there(&file)) {
+                self.unlink(at)?;
+            }
+        }
+        let old = std::mem::take(&mut self.imports);
+        let places = self.references();
+        let used = places.iter().map(|&at| {
+            let number = (bytes::u64_le(&self.body, at)? >> 1) as usize;
+            old.get(number).copied().ok_or_else(|| Error::new("a reference to a file that is not listed"))
+        });
+        let used = used.collect::<Result<Vec<_>>>()?;
+        self.imports = used.clone();
+        self.imports.sort();
+        self.imports.dedup();
+        for (at, import) in places.into_iter().zip(used) {
+            let number = self.imports.binary_search(&import).map_err(|_| Error::new("a file was lost"))?;
+            self.put(at, &((number as u64) << 1 | 1).to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// The files that this one needs, by id.
+    pub fn needs(&self) -> impl Iterator<Item = &(Guid, Guid)> {
+        self.imports.iter()
+    }
+
     /// The number of a type, which is added when the file has not had it yet.
     pub fn type_number(&mut self, kind: &Kind) -> Result<usize> {
         let guid = kind.guid()?;
@@ -401,18 +505,19 @@ impl Draft {
             match link {
                 Link::Object(number) => self.point(at, self.at(number)?)?,
                 Link::Import(file, object) => self.import(at, file, object)?,
-                Link::Empty => self.point(at, self.empty_list()?)?,
+                Link::Empty => self.point(at, self.empty_place()?)?,
                 Link::Text(text) => {
                     let place = self.body.len();
-                    self.body.extend(text.as_bytes());
+                    self.body.extend(bytes::from_text(&text));
                     self.body.push(0);
                     self.point(at, place)?;
                 }
                 Link::Rows(list, rows) if rows.is_empty() => {
                     let _ = list;
-                    self.point(at, self.empty_list()?)?;
+                    self.point(at, self.empty_place()?)?;
                 }
                 Link::Rows(list, rows) => self.new_list(at, &list, &rows)?,
+                Link::Type(_) | Link::Boxed(_) => return Err(Error::new("a value with its type cannot be added to a file that exists")),
                 Link::Resource(_) => return Err(Error::new("a resource cannot be added to a file that exists")),
             }
         }
@@ -420,7 +525,7 @@ impl Draft {
     }
 
     /// Where all the lists with nothing in them are.
-    fn empty_list(&self) -> Result<usize> {
+    pub fn empty_place(&self) -> Result<usize> {
         let place = self.regions[0] as usize + ALIGNMENT;
         let count = place - COUNT_SIZE;
         if bytes::u32_le(&self.body, count)? != 0 || self.lists.iter().any(|l| l.at as usize == place) {
@@ -464,13 +569,39 @@ impl Draft {
         self.follow(at, &row.links)
     }
 
+    /// The number that a new object with this id gets. Behind its main object a
+    /// file has its objects by id, as the game searches them.
+    fn number_for(&self, guid: &Guid) -> Result<usize> {
+        let exported = self.exported as usize;
+        if exported == 0 {
+            return Err(Error::new("the file has no object to add one behind"));
+        }
+        if self.number_of(guid).is_some() {
+            return Err(Error::new("the file has an object with this id"));
+        }
+        Ok((1..exported).find(|&object| self.object_guid(object).is_some_and(|known| known > *guid)).unwrap_or(exported))
+    }
+
+    /// Where there is room for a new object with this number, and its id.
+    fn gap_for(&self, number: usize) -> Result<usize> {
+        if number < self.exported as usize {
+            return Ok(self.at(number)? - GUID_SIZE);
+        }
+        let last = number - 1;
+        Ok((self.at(last)? + self.size(last)?).next_multiple_of(ALIGNMENT))
+    }
+
+    /// The number of the object with an id.
+    pub fn number_of(&self, guid: &Guid) -> Option<usize> {
+        (0..self.exported as usize).find(|&object| self.object_guid(object) == Some(*guid))
+    }
+
     /// Add an object that other files can see. Returns its number; the
-    /// objects that they cannot see move up by one.
+    /// objects behind it move up by one.
     pub fn insert(&mut self, class: &Class, guid: Guid, row: &Row) -> Result<usize> {
         let kind = self.type_number(&class.kind)?;
-        let number = self.exported as usize;
-        let last = number.checked_sub(1).ok_or_else(|| Error::new("the file has no object to add one behind"))?;
-        let gap = (self.at(last)? + self.size(last)?).next_multiple_of(ALIGNMENT);
+        let number = self.number_for(&guid)?;
+        let gap = self.gap_for(number)?;
         self.open(gap, (GUID_SIZE + class.size).next_multiple_of(ALIGNMENT))?;
         let place = gap + GUID_SIZE;
         self.put(gap, &guid)?;
@@ -498,8 +629,76 @@ impl Draft {
         self.guid
     }
 
-    /// Bytes an object takes, without the id in front of the next one.
-    fn size(&self, object: usize) -> Result<usize> {
+    /// Let this be a file of its own, such as a second copy of one.
+    pub fn set_guid(&mut self, guid: Guid) {
+        self.guid = guid;
+    }
+
+    /// The file's layout as text, for finding out how the game lays files out.
+    pub fn layout(&self) -> String {
+        let name = |guid: &Guid| Types::get().by_guid(guid).map_or(bytes::hex(guid), |kind| format!("{}({})", kind.name, kind.size));
+        let info = |list: &ListInfo| format!("{}x{} {}", list.at, list.count, bytes::hex(&list.rest));
+        format!(
+            "types {:?}\nobjects {:?} exported {}\npointers {:?}\nresources {:?}\nimports {} at {:?}\ntype places {:?}\nregions {:?} body {}\nlists {:?}\nboxed {:?}",
+            self.kinds.iter().map(name).collect::<Vec<_>>(),
+            self.objects.iter().zip(0..).map(|(at, object)| format!("{at}:{}", self.kind(object).map_or("?", |kind| &kind.name))).collect::<Vec<_>>(),
+            self.exported,
+            self.pointers.iter().map(|&at| format!("{at}>{}", self.target(at as usize).unwrap_or(0))).collect::<Vec<_>>(),
+            self.resources, self.imports.len(), self.import_offsets, self.type_offsets, self.regions, self.body.len(),
+            self.lists.iter().map(info).collect::<Vec<_>>(),
+            self.boxed.iter().map(info).collect::<Vec<_>>(),
+        )
+    }
+
+    /// The parts in which two files differ, for tests.
+    pub fn differences(&self, other: &Draft) -> Vec<&'static str> {
+        let parts = [
+            ("types", self.kinds != other.kinds),
+            ("signatures", self.signatures != other.signatures),
+            ("exported", self.exported != other.exported),
+            ("objects", self.objects != other.objects),
+            ("pointers", self.pointers != other.pointers),
+            ("resources", self.resources != other.resources),
+            ("imports", self.imports != other.imports),
+            ("import places", self.import_offsets != other.import_offsets),
+            ("type places", self.type_offsets != other.type_offsets),
+            ("regions", self.regions != other.regions),
+            ("lists", self.lists != other.lists),
+            ("boxed", self.boxed != other.boxed),
+            ("body size", self.body.len() != other.body.len()),
+            ("body", self.body != other.body),
+        ];
+        parts.into_iter().filter(|(_, differs)| *differs).map(|(name, _)| name).collect()
+    }
+
+    /// How a boxed value is described: one that has its type with it.
+    pub fn boxed_description(&self, start: usize) -> Option<(u32, [u8; 8])> {
+        self.boxed.iter().find(|value| value.at as usize == start).map(|value| (value.count, value.rest))
+    }
+
+    /// Where the boxed values and the text start.
+    pub fn regions(&self) -> (usize, usize) {
+        (self.regions[1] as usize, self.regions[2] as usize)
+    }
+
+    pub fn boxed_starts(&self) -> impl Iterator<Item = usize> + '_ {
+        self.boxed.iter().map(|value| value.at as usize)
+    }
+
+    /// Where every list with something in it starts.
+    pub fn list_starts(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lists.iter().map(|list| list.at as usize)
+    }
+
+    /// Where the list behind this one starts, or whatever follows all lists.
+    pub fn behind_list(&self, start: usize) -> usize {
+        let next = self.lists.iter().map(|list| list.at as usize).filter(|&at| at > start).min();
+        next.unwrap_or(self.regions[1] as usize)
+    }
+
+    /// Bytes an object takes, without the id in front of the next one. The
+    /// type data leaves out the end of some types.
+    pub fn size(&self, object: usize) -> Result<usize> {
         let at = self.at(object)?;
         let next = self.objects.get(object + 1).copied().unwrap_or(self.regions[0]) as usize;
         let id = if object + 1 < self.exported as usize { GUID_SIZE } else { 0 };
@@ -512,20 +711,20 @@ impl Draft {
     }
 
     /// Copy an exported object, under an id of its own. The copy refers to
-    /// all that the first one does. Its number is returned; the objects that
-    /// are not exported move up by one.
+    /// all that the first one does. Its number is returned; the objects
+    /// behind it move up by one.
     pub fn copy(&mut self, object: usize, guid: Guid) -> Result<usize> {
         if object >= self.exported as usize {
             return Err(Error::new("only exported objects can be copied"));
         }
         let (from, size) = (self.at(object)?, self.size(object)?);
-        let number = self.exported as usize;
-        let last = number - 1;
-        let gap = self.at(last)? + self.size(last)?;
+        let number = self.number_for(&guid)?;
+        let gap = self.gap_for(number)?;
         let place = gap + GUID_SIZE;
+        let data = self.read(from, size)?.to_vec();
         // objects start on whole rows, so the gap has to be of whole rows too
         self.open(gap, GUID_SIZE + size.next_multiple_of(ALIGNMENT))?;
-        let data = self.read(from, size)?.to_vec();
+        let from = self.at(object)?;
         self.put(gap, &guid)?;
         self.put(place, &data)?;
         self.objects.insert(number, place as u32);

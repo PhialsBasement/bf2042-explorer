@@ -73,7 +73,8 @@ pub struct Solid {
     pub blueprint: Guid,
     pub entity: Guid,
     pub mesh: (Guid, Guid),
-    pub collision: (Guid, Guid),
+    /// None for what nothing touches, such as a bush.
+    pub collision: Option<(Guid, Guid)>,
     pub low: Vec3,
     pub high: Vec3,
     pub bodies: Vec<Body>,
@@ -97,37 +98,42 @@ impl Solid {
         let blueprint = file.add(BLUEPRINT, Some(self.blueprint));
         let entity = file.add(ENTITY, Some(self.entity));
         let part = file.add(PART, None);
-        for body in &self.bodies {
-            add_body(&mut file, body);
-        }
-        let health = file.add(HEALTH, None);
-        let physics = file.add(PHYSICS, None);
-        let mapping = file.add(MAPPING, None);
+        let solid = self.collision.map(|collision| {
+            self.bodies.iter().for_each(|body| add_body(&mut file, body));
+            let [health, physics, mapping] = [HEALTH, PHYSICS, MAPPING].map(|class| file.add(class, None));
+            (collision, health, physics, mapping)
+        });
         let state = file.add(PART_STATE, None);
 
         file.link(blueprint, 24, Link::Text(self.path.clone()));
         for at in [40, 48, 72] {
             file.link(blueprint, at, Link::Empty);
         }
-        let mut event = Row { data: vec![0; 32], links: vec![(0, Link::Object(physics)), (8, Link::Object(health))] };
-        event.data[16..20].copy_from_slice(&1u32.to_le_bytes());
-        event.data[20..24].copy_from_slice(&EVENT.to_le_bytes());
-        event.data[24..28].copy_from_slice(&EVENT.to_le_bytes());
-        file.link(blueprint, 64, Link::Rows(EVENTS, vec![event]));
         file.link(blueprint, 104, Link::Object(entity));
 
-        for (object, id) in [entity, part, health, physics, mapping].into_iter().zip(self.ids) {
+        let mut numbered = vec![entity, part];
+        let mut components = vec![part];
+        match solid {
+            Some((collision, health, physics, mapping)) => {
+                numbered.extend([health, physics, mapping]);
+                components.extend([health, mapping, physics]);
+                add_solid(&mut file, blueprint, collision, [health, physics, mapping]);
+            }
+            None => file.link(blueprint, 64, Link::Empty),
+        }
+        for (object, id) in numbered.into_iter().zip(self.ids) {
             file.put(object, 24, &id.to_le_bytes());
             file.put(object, 32, &no_transform());
         }
         let references = |objects: &[usize]| {
             objects.iter().map(|&o| Row { data: vec![0; 8], links: vec![(0, Link::Object(o))] }).collect::<Vec<_>>()
         };
-        file.link(entity, 96, Link::Rows(COMPONENTS, references(&[part, health, mapping, physics])));
+        file.link(entity, 96, Link::Rows(COMPONENTS, references(&components)));
         let bounds = [self.low.extend(0.0).to_array(), self.high.extend(0.0).to_array()].concat();
         file.link(entity, 104, Link::Rows(PART_BOXES, vec![Row { data: floats(&bounds), links: Vec::new() }]));
-        // four components take part on each side, and it is on
-        file.put(entity, 112, &[0, 0, 4, 4]);
+        // how many components take part on each side, and it is on
+        let count = components.len() as u8;
+        file.put(entity, 112, &[0, 0, count, count]);
         file.put(entity, 128, &[1, 1]);
         for at in [144, 152, 168, 176, 200] {
             file.link(entity, at, Link::Empty);
@@ -139,16 +145,25 @@ impl Solid {
         file.link(part, 96, Link::Empty);
         file.link(part, 112, Link::Rows(PART_STATES, references(&[state])));
         file.link(state, 32, Link::Empty);
-        // the order of the components on either side, then that they are used
-        for (object, order) in [(health, [0, 1, 1]), (mapping, [0, 2, 2]), (physics, [0, 3, 3])] {
-            file.link(object, 96, Link::Empty);
-            file.put(object, 104, &order);
-        }
-        file.link(physics, 112, Link::Import(self.collision.0, self.collision.1));
-        file.link(physics, 120, Link::Empty);
-        file.put(physics, 128, &CLIENT_AND_SERVER.to_le_bytes());
         file.to_bytes()
     }
+}
+
+/// Link the parts that make an object solid.
+fn add_solid(file: &mut NewFile, blueprint: usize, collision: (Guid, Guid), [health, physics, mapping]: [usize; 3]) {
+    let mut event = Row { data: vec![0; 32], links: vec![(0, Link::Object(physics)), (8, Link::Object(health))] };
+    event.data[16..20].copy_from_slice(&1u32.to_le_bytes());
+    event.data[20..24].copy_from_slice(&EVENT.to_le_bytes());
+    event.data[24..28].copy_from_slice(&EVENT.to_le_bytes());
+    file.link(blueprint, 64, Link::Rows(EVENTS, vec![event]));
+    // the order of the components on either side, then that they are used
+    for (object, order) in [(health, [0, 1, 1]), (mapping, [0, 2, 2]), (physics, [0, 3, 3])] {
+        file.link(object, 96, Link::Empty);
+        file.put(object, 104, &order);
+    }
+    file.link(physics, 112, Link::Import(collision.0, collision.1));
+    file.link(physics, 120, Link::Empty);
+    file.put(physics, 128, &CLIENT_AND_SERVER.to_le_bytes());
 }
 
 fn add_body(file: &mut NewFile, body: &Body) {

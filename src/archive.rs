@@ -15,7 +15,7 @@ pub const SIGNATURE_SIZE: usize = 556;
 const SIZE_LIMIT: usize = 1 << 30;
 const BLOCK_HEADER: usize = 8;
 const INLINE_SIZE_MASK: u32 = 0x3fff_ffff;
-const BUNDLE_ROW: usize = 16;
+pub(crate) const BUNDLE_ROW: usize = 16;
 
 /// Where overlays are kept, inside the game's folder.
 pub const MODS: &str = "Mods";

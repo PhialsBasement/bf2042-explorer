@@ -91,3 +91,19 @@ fn a_damaged_file_is_an_error() {
     assert!(Draft::parse(b"").is_err());
     assert!(Draft::parse(b"RIFF\0\0\0\0EBX\0EBXD\xff\xff\xff\xff").is_err());
 }
+
+/// What a file no longer refers to must not be asked for when it is loaded.
+#[test]
+fn files_that_are_not_there_are_forgotten_and_the_others_stay() {
+    let Some(store) = crate::store() else { return };
+    let path = "gamemodes/conquest/level/gm_conquest";
+    let mut file = Draft::parse(&store.read(&store.index.entries[store.find(path, "ebx").unwrap()]).unwrap()).unwrap();
+    let before: Vec<_> = file.references().into_iter().map(|at| (at, file.imported(at).unwrap())).collect();
+    let gone = before[0].1.0;
+    file.forget_files(&|id| *id != gone).unwrap();
+    let file = Draft::parse(&file.to_bytes()).unwrap();
+    assert!(file.needs().all(|(id, _)| *id != gone));
+    let after: Vec<_> = file.references().into_iter().map(|at| (at, file.imported(at).unwrap())).collect();
+    let expected: Vec<_> = before.into_iter().filter(|(_, (id, _))| *id != gone).collect();
+    assert_eq!(after, expected, "every other reference leads where it did");
+}

@@ -2,7 +2,7 @@
 use image::RgbaImage;
 use rayon::prelude::*;
 
-const STEPS: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
+pub(crate) const STEPS: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
 
 pub type Pixels = [[u8; 4]; 16];
 

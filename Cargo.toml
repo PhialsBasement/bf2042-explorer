@@ -14,9 +14,9 @@ cbc = { version = "0.1", features = ["alloc"] }
 dirs = "6"
 egui_extras = "0.31"
 glam = "0.29"
-gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
+gltf = { version = "1.4", default-features = false, features = ["extras", "names", "utils"] }
 half = "2"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["hdr", "png"] }
 oozextract = "0.5.8"
 parry3d = "0.17"
 postcard = { version = "1", features = ["use-std"] }

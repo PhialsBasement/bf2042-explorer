@@ -1,6 +1,6 @@
 //! Checks that new meshes' and textures' files are like the game's own.
 use crate::store;
-use bf2042_explorer::{archive::Toc, bytes, ebx_write::Draft, kinds, material::{self, Material, MeshAsset, Shading}, texture::Texture};
+use bf2042_explorer::{archive::{Guid, Toc}, assemble::says, bytes, ebx_write::Draft, kinds, material::{self, Material, MeshAsset, Shading, Value}, texture::Texture};
 use image::{Rgba, RgbaImage};
 use rayon::prelude::*;
 
@@ -18,18 +18,34 @@ fn wide(file: &Draft, at: usize) -> u64 {
     bytes::u64_le(file.read(at, 8).unwrap(), 0).unwrap()
 }
 
-/// Read what makes this mesh its own, if textures are all its materials have.
+/// The named files in a list, such as textures.
+fn named(file: &Draft, field: usize) -> Option<Vec<(String, (Guid, Guid))>> {
+    let (rows, count) = file.list(field).ok()?;
+    (0..count).map(|k| Some((text(file, rows + 16 * k)?, file.imported(rows + 16 * k + 8)?))).collect()
+}
+
+fn values(file: &Draft, field: usize) -> Option<Vec<Value>> {
+    let (rows, count) = file.list(field).ok()?;
+    let row = |at: usize| {
+        let raw = file.read(at, 32).ok()?;
+        let value = std::array::from_fn(|i| bytes::f32_le(raw, 4 * i).unwrap());
+        Some(Value { name: text(file, at + 16)?, value, kind: bytes::u32_le(raw, 24).ok()? })
+    };
+    (0..count).map(|k| row(rows + 32 * k)).collect()
+}
+
+/// Read what makes this mesh its own, if it has nothing that we cannot write.
 fn mesh(raw: &[u8]) -> Option<MeshAsset> {
     let file = Draft::parse(raw).ok()?;
     let at = file.at(0).ok()?;
-    let materials = (1..file.len())
-        .map(|i| {
-            let at = file.at(i).ok()?;
-            let is_plain = [24, 48, 64, 72].iter().all(|&o| file.list(at + o).is_ok_and(|l| l.1 == 0));
-            let (rows, count) = file.list(at + 40).ok()?;
-            let textures = (0..count).map(|k| Some((text(&file, rows + 16 * k)?, file.imported(rows + 16 * k + 8)?))).collect::<Option<_>>()?;
-            let shading = Shading { shader: file.imported(at + 32)?, textures };
-            (is_plain && file.kind(i)?.name == "MeshMaterial").then_some(Material { guid: file.object_guid(i)?, shading })
+    let (listed, count) = file.list(at + 32).ok()?;
+    let materials = (0..count)
+        .map(|row| {
+            let at = file.target(listed + 8 * row)?;
+            let i = (1..file.len()).find(|&i| file.at(i).ok() == Some(at))?;
+            let is_plain = [64, 72].iter().all(|&o| file.list(at + o).is_ok_and(|l| l.1 == 0));
+            let shading = Shading { shader: file.imported(at + 32)?, choices: named(&file, at + 24)?, textures: named(&file, at + 40)?, values: values(&file, at + 48)? };
+            (is_plain && file.kind(i)?.name == "MeshMaterial").then_some(Material { guid: file.object_guid(i)?, way: 0, shading })
         })
         .collect::<Option<Vec<_>>>()?;
     let is_plain = wide(&file, at + 72) == 0 && wide(&file, at + 80) == 0 && wide(&file, at + 104) == 0 && wide(&file, at + 112) == u64::MAX
@@ -48,11 +64,22 @@ fn mesh(raw: &[u8]) -> Option<MeshAsset> {
 fn the_games_mesh_assets_can_be_made_again_from_nothing() {
     let Some(store) = store() else { return };
     let files: Vec<_> = store.index.entries.iter().filter(|e| store.kind(e) == kinds::EBX && store.class(e) == "RigidMeshAsset").collect();
-    let results: Vec<bool> = files.par_iter().filter_map(|e| { let raw = store.read(e).ok()?; Some(mesh(&raw)?.asset().unwrap() == raw) }).collect();
-    let same = results.iter().filter(|same| **same).count();
-    println!("{same} of {} the same to the byte", results.len());
+    // what every object says; where its lists are in the file means nothing
+    let meaning = |raw: &[u8]| { let file = Draft::parse(raw).unwrap(); (0..file.len()).map(|i| says(&file, i).unwrap()).collect::<Vec<_>>() };
+    let results: Vec<(bool, bool, bool)> = files.par_iter().filter_map(|entry| {
+        let raw = store.read(entry).ok()?;
+        let asset = mesh(&raw)?;
+        let made = asset.asset().unwrap();
+        let is_simple = asset.materials.iter().all(|m| m.shading.choices.is_empty() && m.shading.values.is_empty());
+        Some((is_simple, made == raw, meaning(&made) == meaning(&raw)))
+    }).collect();
+    let share = |of: Vec<bool>| 100 * of.iter().filter(|same| **same).count() / of.len();
+    let to_the_byte = share(results.iter().filter(|r| r.0).map(|r| r.1).collect());
+    let simple = share(results.iter().filter(|r| r.0).map(|r| r.2).collect());
+    let with_values = share(results.iter().filter(|r| !r.0).map(|r| r.2).collect());
+    println!("of {}: {to_the_byte}% of the simple ones the same to the byte, {simple}% say the same, and {with_values}% of those with values or choices", results.len());
     // the others cast no shadow, are drawn at another distance, and such
-    assert!(same * 100 > results.len() * 80);
+    assert!(to_the_byte > 80 && simple > 80 && with_values > 80);
 }
 
 #[test]

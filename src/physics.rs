@@ -2,18 +2,22 @@
 //!
 //! A file is a header, then bodies, meshes and shapes in rows of one size,
 //! then the meshes' data. A shape places a mesh, or is a ball or capsule by
-//! itself. A level's file also has a tree over all of its shapes.
-use std::collections::{BTreeSet, HashMap, HashSet};
+//! itself. A level's file also has a tree over all of its shapes, and there
+//! many shapes can place the same mesh, each turned its own way.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
-use glam::{Quat, Vec3};
+use glam::{Mat3, Quat, Vec3};
 use parry3d::math::Point;
 use parry3d::transformation::try_convex_hull;
 use parry3d::transformation::vhacd::{VHACDParameters, VHACD};
 
 use crate::boxes::{self, Bounds, NODE_SIZE};
+use crate::solid_faces::{edges, Faces};
 use crate::{bytes, Error, Result};
 
+/// What nearly all of the game's levels have in their last count.
+const LEVEL_EXTRA: u32 = 4;
 const MAGIC: u32 = 0x7c7a_2e4a;
 const HEADER_SIZE: usize = 0x38;
 const COUNTS_AT: usize = 8;
@@ -35,8 +39,6 @@ const PART_COUNT: usize = 8;
 const PART_POINTS: usize = 0;
 /// Only meshes that stop soldiers have this. They slide through one without.
 const PART_EDGES: usize = 4;
-/// Points are in one place when they round to the same tenth of a millimetre.
-const SAME_PLACE: f32 = 10_000.0;
 /// The plane of each face, which only convex pieces have.
 const PART_PLANES: usize = 6;
 const PART_NODES: usize = 7;
@@ -64,6 +66,8 @@ const TRIANGLES: u32 = 6;
 const CONVEX_FACE_LIMIT: usize = 250;
 /// How close points may be when a hull is built, in metres.
 const HULL_GRIDS: [f32; 5] = [0.02, 0.05, 0.1, 0.15, 0.2];
+/// No solid piece is thinner than this, in metres.
+const THINNEST: f32 = 0.02;
 const NO_MESH: u32 = u32::MAX;
 /// Every shape of a level has these.
 const LEVEL_GROUP: u32 = 0x7fff_ffff;
@@ -80,6 +84,12 @@ pub const STOPS_SOLDIERS: Surface = [0x859f_4b83, 0xe668_6c9c, STOPS_NOTHING];
 pub const STOPS_BULLETS: Surface = [STOPS_NOTHING, STOPS_NOTHING, 0xbd95_7d4a];
 /// The largest mesh in the game that stops soldiers has 7735 faces.
 const SOLDIER_FACE_LIMIT: usize = 7000;
+/// The server makes room for this many shapes and meshes when it starts, and
+/// writes past the end when a level has more.
+const SHAPE_LIMIT: usize = 300_000;
+const MESH_LIMIT: usize = 250_000;
+/// How far a turn may be from a true one, for values that were rounded.
+const TURN_SLACK: f32 = 0.001;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Counts {
@@ -92,6 +102,10 @@ struct Counts {
     meshes: u32,
     compounds: u32,
     extra: u32,
+}
+
+impl Counts {
+    const NONE: Counts = Counts { version: 2, bodies: 0, shapes: 0, tree_shapes: 0, trees: 0, meshes: 0, compounds: 0, extra: 0 };
 }
 
 #[derive(Clone)]
@@ -109,6 +123,10 @@ pub struct Physics {
     shapes: Vec<[u8; SHAPE_SIZE]>,
     tree: Option<Tree>,
     data: Vec<u8>,
+    /// How many parts of the level the shapes belong to.
+    parts: u32,
+    /// Whether the tree knows all shapes.
+    is_planted: bool,
 }
 
 #[derive(Clone)]
@@ -132,6 +150,28 @@ pub struct Solid {
     data: Vec<u8>,
     middle: Vec3,
     surface: Surface,
+    material: u32,
+}
+
+/// Where a shape goes. A scale below 0 mirrors it, as the game does too.
+struct Turned {
+    turn: Quat,
+    scale: f32,
+    at: Vec3,
+}
+
+impl Turned {
+    const HERE: Turned = Turned { turn: Quat::IDENTITY, scale: 1.0, at: Vec3::ZERO };
+
+    fn new(turn: Mat3, at: Vec3) -> Result<Turned> {
+        let scale = turn.x_axis.length() * turn.determinant().signum();
+        let true_turn = turn * scale.recip();
+        let is_true = (true_turn * true_turn.transpose()).abs_diff_eq(Mat3::IDENTITY, TURN_SLACK);
+        if !is_true || !at.is_finite() {
+            return Err(Error::new("a solid can only be moved, turned, and scaled alike on all sides"));
+        }
+        Ok(Turned { turn: Quat::from_mat3(&true_turn).normalize(), scale, at })
+    }
 }
 
 fn vec3(data: &[u8], at: usize) -> Result<Vec3> {
@@ -142,9 +182,20 @@ fn put(data: &mut [u8], at: usize, value: &[u8]) {
     data[at..at + value.len()].copy_from_slice(value);
 }
 
-/// Where a self-relative offset leads.
+/// Where a self-relative offset leads. The game reads it with a sign.
 fn follow(data: &[u8], at: usize) -> Result<usize> {
-    Ok(at + bytes::u32_le(data, at)? as usize)
+    let step = usize::try_from(bytes::i32_le(data, at)?).map_err(|_| Error::new("an offset in a physics file leads back"))?;
+    Ok(at + step)
+}
+
+/// The offset written at `from` that leads to `to`.
+fn step(from: usize, to: usize) -> Result<[u8; 4]> {
+    let step = to.checked_sub(from).and_then(|step| i32::try_from(step).ok());
+    Ok(step.ok_or_else(|| Error::new("the collision is too large for one file"))?.to_le_bytes())
+}
+
+fn count_of(value: usize) -> Result<u32> {
+    u32::try_from(value).map_err(|_| Error::new("the collision has too many parts"))
 }
 
 impl Physics {
@@ -194,19 +245,28 @@ impl Physics {
         let meshes = (0..counts.meshes as usize)
             .map(|i| Mesh::parse(raw, meshes + i * MESH_SIZE, start..end))
             .collect::<Result<_>>()?;
-        Ok(Physics {
+        let mut out = Physics {
             counts,
             bodies: rows(bodies, counts.bodies, BODY_SIZE)?.to_vec(),
             meshes,
             shapes: rows(shapes, counts.shapes, SHAPE_SIZE)?.as_chunks().0.to_vec(),
             tree,
             data,
-        })
+            parts: 0,
+            is_planted: true,
+        };
+        for shape in 0..out.shapes.len() {
+            out.parts = out.parts.max(out.part(shape)?.saturating_add(1));
+        }
+        Ok(out)
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         if self.counts.compounds > 0 {
             return Err(Error::new("compound shapes cannot be written yet"));
+        }
+        if !self.is_planted {
+            return Err(Error::new("the tree has to be planted before the collision is written"));
         }
         let c = &self.counts;
         let mut out = Vec::new();
@@ -217,21 +277,20 @@ impl Physics {
         let shapes_at = (meshes_at + self.meshes.len() * MESH_SIZE).next_multiple_of(SHAPES_ALIGNMENT);
         let data_at = shapes_at + self.shapes.len() * SHAPE_SIZE;
         for (i, section) in [HEADER_SIZE, meshes_at, shapes_at, shapes_at, data_at].into_iter().enumerate() {
-            out.extend(((section - SECTIONS_AT - 4 * i) as u32).to_le_bytes());
+            out.extend(step(SECTIONS_AT + 4 * i, section)?);
         }
         out.extend(&self.bodies);
         let place = data_at + if self.tree.is_some() { TREE_HEADER } else { 0 };
         for mesh in &self.meshes {
-            out.extend(mesh.row_at(out.len(), place));
+            out.extend(mesh.row_at(out.len(), place)?);
         }
         out.resize(shapes_at, 0);
         out.extend(self.shapes.as_flattened());
         if let Some(tree) = &self.tree {
             let nodes_at = data_at + TREE_NODES_AT;
             out.extend(tree.bounds.low.to_array().into_iter().chain(tree.bounds.high.to_array()).flat_map(f32::to_le_bytes));
-            out.extend(((tree.nodes.len() / NODE_SIZE) as u32).to_le_bytes());
-            let step = if tree.nodes.is_empty() { 0 } else { place + self.data.len() - nodes_at };
-            out.extend((step as u32).to_le_bytes());
+            out.extend(count_of(tree.nodes.len() / NODE_SIZE)?.to_le_bytes());
+            out.extend(if tree.nodes.is_empty() { [0; 4] } else { step(nodes_at, place + self.data.len())? });
             out.extend([0; 4]);
         }
         out.extend(&self.data);
@@ -246,68 +305,118 @@ impl Physics {
         self.shapes.len()
     }
 
+    pub fn mesh_count(&self) -> usize {
+        self.meshes.len()
+    }
+
     /// The surfaces in use, which new shapes can be given too.
     pub fn surface(&self, shape: usize) -> Result<Surface> {
         let row = self.shapes.get(shape).ok_or_else(|| Error::new("no such shape"))?;
         Ok(std::array::from_fn(|i| u32::from_le_bytes(std::array::from_fn(|k| row[SHAPE_SURFACE + 4 * i + k]))))
     }
 
+    /// A level's collision with nothing in it.
+    pub fn level() -> Physics {
+        let tree = Tree { bounds: Bounds { low: Vec3::ZERO, high: Vec3::ZERO }, nodes: Vec::new(), tail: Vec::new() };
+        Physics::empty(Counts { trees: 1, extra: LEVEL_EXTRA, ..Counts::NONE }, Some(tree))
+    }
+
+    fn empty(counts: Counts, tree: Option<Tree>) -> Physics {
+        Physics { counts, bodies: Vec::new(), meshes: Vec::new(), shapes: Vec::new(), tree, data: Vec::new(), parts: 0, is_planted: true }
+    }
+
     /// The collision of one object that never moves, by itself.
-    pub fn object(solids: &[Solid], flags: u32) -> Physics {
-        let counts = Counts { version: 2, bodies: 1, shapes: 0, tree_shapes: 0, trees: 0, meshes: 0, compounds: 0, extra: 0 };
-        let mut out = Physics { counts, bodies: Vec::new(), meshes: Vec::new(), shapes: Vec::new(), tree: None, data: Vec::new() };
-        solids.iter().for_each(|solid| out.push(solid, 0, OBJECT_GROUP, flags));
+    pub fn object(solids: &[Solid]) -> Result<Physics> {
+        let mut out = Physics::empty(Counts { bodies: 1, ..Counts::NONE }, None);
+        let first_mesh = out.keep_meshes(solids)?;
+        for (mesh, solid) in (first_mesh..).zip(solids) {
+            out.place(solid, mesh, &Turned::HERE, 0, OBJECT_GROUP);
+        }
         // turned no way, no weight to turn, its middle, its mass
         out.bodies.extend([0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0].iter().flat_map(|v| v.to_le_bytes()));
         out.bodies.extend(1u32.to_le_bytes());
         out.bodies.extend([-1.0f32; 3].iter().flat_map(|v| v.to_le_bytes()));
         out.bodies.resize(BODY_SIZE, 0);
-        out
+        Ok(out)
     }
 
-    fn push(&mut self, solid: &Solid, part: u32, group: u32, flags: u32) {
-        let surface = solid.surface;
-        let mut row = [0; SHAPE_SIZE];
-        let words = [solid.kind, surface[0], surface[1], surface[2], part, self.counts.meshes, group, flags];
-        put(&mut row, 0, bytemuck::bytes_of(&Quat::IDENTITY.to_array()));
-        put(&mut row, SHAPE_PLACE, bytemuck::bytes_of(&solid.middle.to_array()));
-        put(&mut row, SHAPE_SCALE, &1f32.to_le_bytes());
-        put(&mut row, SHAPE_KIND, bytemuck::bytes_of(&words));
-        self.shapes.push(row);
-        // the tree's nodes that a mesh ends with have to stay aligned
-        self.data.resize(self.data.len().next_multiple_of(ALIGNMENT), 0);
-        self.meshes.push(solid.mesh.moved(self.data.len()));
-        self.data.extend(&solid.data);
-        self.counts.shapes += 1;
-        self.counts.meshes += 1;
-    }
-
-    /// Add parts to a level's file, each made of any number of solids.
-    /// Returns the first new part's number.
-    pub fn add(&mut self, parts: &[Vec<Solid>], flags: u32) -> Result<u32> {
-        if self.tree.is_none() {
-            return Err(Error::new("this file is not a level's"));
+    /// Store the solids' data once. Returns the first new mesh's number.
+    fn keep_meshes(&mut self, solids: &[Solid]) -> Result<u32> {
+        if self.meshes.len() + solids.len() > MESH_LIMIT {
+            return Err(Error::new(format!("a level has room for {MESH_LIMIT} solids")));
         }
-        let used = (0..self.shapes.len()).map(|i| self.part(i)).collect::<Result<Vec<_>>>()?;
-        let first = used.into_iter().max().map_or(0, |part| part + 1);
-        let solids = (first..).zip(parts).flat_map(|(part, solids)| solids.iter().map(move |solid| (part, solid)));
-        for (part, solid) in solids {
-            self.push(solid, part, LEVEL_GROUP, flags);
-            self.counts.tree_shapes += 1;
+        let first = self.counts.meshes;
+        for solid in solids {
+            self.align_data();
+            self.meshes.push(solid.mesh.moved(self.data.len()));
+            self.data.extend(&solid.data);
         }
-        self.plant()?;
+        self.counts.meshes = count_of(self.meshes.len())?;
         Ok(first)
     }
 
-    /// Build the tree again. It goes by the order of the shapes, so that
-    /// changes too; their parts keep saying which is which.
-    fn plant(&mut self) -> Result<()> {
+    /// Trees have to be aligned in the file, where a level's data follows a
+    /// header that is not.
+    fn align_data(&mut self) {
+        let before = if self.tree.is_some() { TREE_HEADER } else { 0 };
+        self.data.resize((before + self.data.len()).next_multiple_of(ALIGNMENT) - before, 0);
+    }
+
+    /// Put a mesh somewhere, as one shape.
+    fn place(&mut self, solid: &Solid, mesh: u32, place: &Turned, part: u32, group: u32) {
+        let at = place.turn * (solid.middle * place.scale) + place.at;
+        let [soldiers, vehicles, bullets] = solid.surface;
+        let words = [solid.kind, soldiers, vehicles, bullets, part, mesh, group, solid.material];
+        let mut row = [0; SHAPE_SIZE];
+        put(&mut row, 0, bytemuck::bytes_of(&place.turn.to_array()));
+        put(&mut row, SHAPE_PLACE, bytemuck::bytes_of(&at.to_array()));
+        put(&mut row, SHAPE_SCALE, &place.scale.to_le_bytes());
+        put(&mut row, SHAPE_KIND, bytemuck::bytes_of(&words));
+        self.shapes.push(row);
+        self.counts.shapes += 1;
+    }
+
+    /// Put an object made of these solids in every place, as one part of the
+    /// level each. The solids are stored once. Returns the first new part's
+    /// number. `plant` has to follow, once, after the last object.
+    pub fn add_copies(&mut self, solids: &[Solid], places: &[(Mat3, Vec3)]) -> Result<u32> {
+        if self.tree.is_none() {
+            return Err(Error::new("this file is not a level's"));
+        }
+        if solids.is_empty() || places.is_empty() {
+            return Err(Error::new("there is no solid or no place to add"));
+        }
+        let shapes = solids.len().saturating_mul(places.len()).saturating_add(self.shapes.len());
+        if shapes > SHAPE_LIMIT {
+            return Err(Error::new(format!("{shapes} solid shapes are too many: a level has room for {SHAPE_LIMIT}")));
+        }
+        let places = places.iter().map(|&(turn, at)| Turned::new(turn, at)).collect::<Result<Vec<_>>>()?;
+        let first_mesh = self.keep_meshes(solids)?;
+        let first_part = self.parts;
+        for (part, place) in (first_part..).zip(&places) {
+            for (mesh, solid) in (first_mesh..).zip(solids) {
+                self.place(solid, mesh, place, part, LEVEL_GROUP);
+            }
+        }
+        self.parts += count_of(places.len())?;
+        self.counts.tree_shapes = self.counts.shapes;
+        self.is_planted = false;
+        Ok(first_part)
+    }
+
+    /// Build the tree over all shapes. It goes by the order of the shapes, so
+    /// that changes too; their parts keep saying which is which.
+    pub fn plant(&mut self) -> Result<()> {
         let all = (0..self.shapes.len()).map(|i| self.shape_bounds(i)).collect::<Result<Vec<_>>>()?;
         let order = boxes::order(&all);
         self.shapes = order.iter().map(|&i| self.shapes[i]).collect();
         let sorted: Vec<Bounds> = order.iter().map(|&i| all[i]).collect();
         let (bounds, nodes) = boxes::build(&sorted);
-        self.tree = Some(Tree { bounds, nodes, tail: vec![0; TREE_TAIL] });
+        self.align_data();
+        // the game's files end at once where there are no nodes
+        let tail = if nodes.is_empty() { Vec::new() } else { vec![0; TREE_TAIL] };
+        self.tree = Some(Tree { bounds, nodes, tail });
+        self.is_planted = true;
         Ok(())
     }
 
@@ -393,14 +502,16 @@ impl Mesh {
     }
 
     /// Its row, once the row is at `at` and the shared data at `place`.
-    fn row_at(&self, at: usize, place: usize) -> [u8; MESH_SIZE] {
+    fn row_at(&self, at: usize, place: usize) -> Result<[u8; MESH_SIZE]> {
         let mut row = self.row;
         for (i, start) in self.starts.iter().enumerate() {
-            let from = at + MESH_PARTS + 4 * i;
-            let step = start.map_or(0, |start| (place + start - from) as u32);
-            put(&mut row, MESH_PARTS + 4 * i, &step.to_le_bytes());
+            let to_part = match start {
+                Some(start) => step(at + MESH_PARTS + 4 * i, place + start)?,
+                None => [0; 4],
+            };
+            put(&mut row, MESH_PARTS + 4 * i, &to_part);
         }
-        row
+        Ok(row)
     }
 
     fn points(&self, data: &[u8]) -> Result<Vec<Vec3>> {
@@ -411,33 +522,34 @@ impl Mesh {
 }
 
 impl Solid {
-    /// Triangles that things cannot pass. Too many for one are divided over
-    /// several.
-    pub fn divide(points: &[Vec3], triangles: &[[u32; 3]], surface: Surface) -> Result<Vec<Solid>> {
-        if triangles.iter().flatten().any(|&i| i as usize >= points.len()) {
-            return Err(Error::new("a triangle uses a point that is not there"));
+    /// Triangles that things cannot pass, open or closed. They stop bullets,
+    /// and whatever moves through them, from both sides; but what stands or
+    /// lies on them is only held by their front, the side from which their
+    /// corners run counter-clockwise. Each material becomes a solid of its
+    /// own, and so does what is too much for one.
+    pub fn divide(points: &[Vec3], triangles: &[[u32; 3]], materials: &[u32], surface: Surface) -> Result<Vec<Solid>> {
+        let faces = Faces::tidy(points, triangles, materials)?;
+        let mut by_material: BTreeMap<u32, Vec<[u32; 3]>> = BTreeMap::new();
+        for (triangle, material) in faces.triangles.iter().zip(&faces.materials) {
+            by_material.entry(*material).or_default().push(*triangle);
         }
-        if points.iter().any(|p| !p.is_finite()) {
-            return Err(Error::new("a point is not a number"));
-        }
-        let (points, triangles) = joined(points, triangles);
-        // one without an area stops nothing
-        let area = |t: &[u32; 3]| {
-            let [a, b, c] = t.map(|i| points[i as usize]);
-            (b - a).cross(c - a).length_squared()
-        };
-        let kept: Vec<[u32; 3]> = triangles.iter().filter(|t| area(t) > 0.0).copied().collect();
-        let around: Vec<Bounds> = kept.iter().map(|t| Bounds::around(t.map(|i| points[i as usize]))).collect();
         let limit = if surface[0] == STOPS_NOTHING { CORNER_LIMIT / 3 } else { SOLDIER_FACE_LIMIT };
         let mut out = Vec::new();
-        for part in boxes::divide(&around, limit) {
-            let triangles: Vec<[u32; 3]> = part.iter().map(|&i| kept[i]).collect();
-            out.push(Solid::new(&points, &triangles, surface)?);
+        for (material, triangles) in by_material {
+            let around: Vec<Bounds> = triangles.iter().map(|t| Bounds::around(t.map(|i| faces.points[i as usize]))).collect();
+            for part in boxes::divide(&around, limit) {
+                let part: Vec<[u32; 3]> = part.iter().map(|&i| triangles[i]).collect();
+                out.push(Solid::new(&faces.points, &part, surface, material)?);
+            }
         }
         Ok(out)
     }
 
-    fn new(points: &[Vec3], triangles: &[[u32; 3]], surface: Surface) -> Result<Solid> {
+    /// The corners of at most `CORNER_LIMIT / 3` triangles fit in 16 bits.
+    fn new(points: &[Vec3], triangles: &[[u32; 3]], surface: Surface, material: u32) -> Result<Solid> {
+        if triangles.is_empty() || 3 * triangles.len() > CORNER_LIMIT {
+            return Err(Error::new("a solid has no faces or too many"));
+        }
         // number only the points in use
         let mut numbers = HashMap::new();
         let mut used = Vec::new();
@@ -459,11 +571,11 @@ impl Solid {
         let edges = (surface[0] != STOPS_NOTHING).then(|| edges(&used, &faces).into_iter().flat_map(f32::to_le_bytes).collect());
         let starts: Vec<u16> = (0..=faces.len() as u16).map(|i| 3 * i).collect();
         let (mesh, data) = Mesh::of(&used, faces.as_flattened(), &starts, bounds, edges, (PART_NODES, nodes));
-        Ok(Solid { kind: TRIANGLES, mesh, data, middle, surface })
+        Ok(Solid { kind: TRIANGLES, mesh, data, middle, surface, material })
     }
 
     /// A filled piece. Nearly everything that stops soldiers is made of these.
-    pub fn convex(hull: &Hull, surface: Surface) -> Result<Solid> {
+    pub fn convex(hull: &Hull, surface: Surface, material: u32) -> Result<Solid> {
         let is_inside = |i: &u16| (*i as usize) < hull.points.len();
         if hull.faces.len() < 4 || hull.faces.len() > CONVEX_FACE_LIMIT || !hull.faces.iter().flatten().all(is_inside) {
             return Err(Error::new("a convex piece has too few or too many faces"));
@@ -476,7 +588,12 @@ impl Solid {
         let points: Vec<Vec3> = hull.points.iter().map(|p| *p - middle).collect();
         let starts: Vec<u16> = (0..=hull.faces.len() as u16).map(|i| 3 * i).collect();
         let (mesh, data) = Mesh::convex(&points, hull.faces.as_flattened(), &starts);
-        Ok(Solid { kind: CONVEX, mesh, data, middle, surface })
+        Ok(Solid { kind: CONVEX, mesh, data, middle, surface, material })
+    }
+
+    /// What it is made of. The asset beside the collision lists this too.
+    pub fn material(&self) -> u32 {
+        self.material
     }
 }
 
@@ -486,19 +603,35 @@ pub fn hulls(points: &[Vec3], triangles: &[[u32; 3]]) -> Result<Vec<Hull>> {
     if triangles.is_empty() || !triangles.iter().flatten().all(is_inside) || points.iter().any(|p| !p.is_finite()) {
         return Err(Error::new("the solid shape is damaged"));
     }
-    let (points, triangles) = joined(points, triangles);
+    let Faces { points, triangles, .. } = Faces::tidy(points, triangles, &vec![0; triangles.len()])?;
+    if triangles.is_empty() {
+        return Err(Error::new("the solid shape has no faces"));
+    }
+    let is_whole = is_convex(&points, &triangles);
     let points: Vec<Point<f32>> = points.iter().map(|p| Point::new(p.x, p.y, p.z)).collect();
+    if is_whole {
+        return Ok(vec![Hull::around(&points)]);
+    }
     let settings = VHACDParameters { resolution: 128, concavity: 0.005, max_convex_hulls: 64, ..Default::default() };
     let cut = VHACD::decompose(&settings, &points, &triangles, true);
     let pieces = cut.compute_primitive_intersections(&points, &triangles);
-    pieces.iter().filter(|piece| piece.len() >= 4).map(|piece| Hull::around(piece)).collect()
+    Ok(pieces.iter().filter(|piece| piece.len() >= 4).map(|piece| Hull::around(piece)).collect())
+}
+
+/// Whether no point is in front of any face, so that nothing has to be cut.
+fn is_convex(points: &[Vec3], triangles: &[[u32; 3]]) -> bool {
+    triangles.iter().all(|face| {
+        let [a, b, c] = face.map(|i| points[i as usize]);
+        let way = (b - a).cross(c - a).normalize_or_zero();
+        way == Vec3::ZERO || points.iter().all(|point| way.dot(*point - a) < THINNEST)
+    }) && points.len() <= CONVEX_FACE_LIMIT
 }
 
 impl Hull {
     /// The library can fail on points that nearly touch or line up, so they
     /// are put on a grid, a coarser one each time, until the result is right
     /// and simple enough.
-    fn around(points: &[Point<f32>]) -> Result<Hull> {
+    fn around(points: &[Point<f32>]) -> Hull {
         for grid in HULL_GRIDS {
             let places: BTreeSet<[i32; 3]> = points.iter().map(|p| [p.x, p.y, p.z].map(|v| (v / grid).round() as i32)).collect();
             let tidy: Vec<Point<f32>> = places.iter().map(|p| Point::from(p.map(|v| v as f32 * grid))).collect();
@@ -508,11 +641,24 @@ impl Hull {
                 faces: faces.iter().map(|f| f.map(|i| i as u16)).collect(),
             };
             let reach = tidy.iter().map(|p| hull.distance(Vec3::new(p.x, p.y, p.z))).fold(0.0, f32::max);
-            if reach < grid && (4..=CONVEX_FACE_LIMIT).contains(&hull.faces.len()) {
-                return Ok(hull);
+            let middle = hull.points.iter().sum::<Vec3>() / hull.points.len().max(1) as f32;
+            // a flat one has two sides and nothing in between
+            let is_filled = hull.distance(middle) < -THINNEST / 4.0;
+            if is_filled && reach < grid && (4..=CONVEX_FACE_LIMIT).contains(&hull.faces.len()) {
+                return hull;
             }
         }
-        Err(Error::new("a solid piece could not be closed"))
+        Hull::boxed(points)
+    }
+
+    /// A box around points that are too thin for anything else.
+    fn boxed(points: &[Point<f32>]) -> Hull {
+        let all = Bounds::around(points.iter().map(|p| Vec3::new(p.x, p.y, p.z)));
+        let more = (Vec3::splat(THINNEST) - (all.high - all.low)).max(Vec3::ZERO) / 2.0;
+        let (low, high) = (all.low - more, all.high + more);
+        let corner = |i: usize| Vec3::new([low.x, high.x][i & 1], [low.y, high.y][i >> 1 & 1], [low.z, high.z][i >> 2]);
+        const FACES: [[u16; 3]; 12] = [[0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4], [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5]];
+        Hull { points: (0..8).map(corner).collect(), faces: FACES.to_vec() }
     }
 
     /// How far a point is in front of the nearest face; below 0 is inside.
@@ -543,72 +689,6 @@ fn plane(ring: &[Vec3]) -> [u8; 8] {
     let [x, y] = packed_direction(way).map(i16::to_le_bytes);
     let far = (-way.dot(ring[0])).to_le_bytes();
     [x[0], x[1], y[0], y[1], far[0], far[1], far[2], far[3]]
-}
-
-fn place_of(point: Vec3) -> [i64; 3] {
-    point.to_array().map(|v| (v * SAME_PLACE).round() as i64)
-}
-
-/// Make points in one place one point. A model has several at its texture's
-/// seams, and there a solid would come apart into pieces.
-fn joined(points: &[Vec3], triangles: &[[u32; 3]]) -> (Vec<Vec3>, Vec<[u32; 3]>) {
-    let (mut numbers, mut kept) = (HashMap::new(), Vec::new());
-    let new: Vec<u32> = points
-        .iter()
-        .map(|&point| {
-            *numbers.entry(place_of(point)).or_insert_with(|| {
-                kept.push(point);
-                kept.len() as u32 - 1
-            })
-        })
-        .collect();
-    let mut faces: Vec<[u32; 3]> = triangles.iter().map(|t| t.map(|i| new[i as usize])).collect();
-    // no edge may be used twice the same way, so a face that would gets
-    // points of its own
-    let mut used = HashSet::new();
-    for face in &mut faces {
-        let sides = |f: &[u32; 3]| [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])];
-        if sides(face).iter().any(|side| used.contains(side)) {
-            *face = face.map(|i| {
-                kept.push(kept[i as usize]);
-                kept.len() as u32 - 1
-            });
-        }
-        used.extend(sides(face));
-    }
-    (kept, faces)
-}
-
-/// How sharp the edge after each corner is: the cosine of half the angle for
-/// one that points outward, and 1 for any other.
-pub fn edges(points: &[Vec3], faces: &[[u16; 3]]) -> Vec<f32> {
-    // points in one place count as one, as a seam in the texture is no edge
-    let place = |i: u16| place_of(points[i as usize]);
-    let normal = |f: &[u16; 3]| {
-        let [a, b, c] = f.map(|i| points[i as usize]);
-        (b - a).cross(c - a).normalize_or_zero()
-    };
-    let mut sides: HashMap<_, Vec<(usize, usize)>> = HashMap::new();
-    for (f, face) in faces.iter().enumerate() {
-        for side in 0..3 {
-            sides.entry((place(face[side]), place(face[(side + 1) % 3]))).or_default().push((f, side));
-        }
-    }
-    let mut out = Vec::with_capacity(3 * faces.len());
-    for face in faces {
-        for side in 0..3 {
-            let other = sides.get(&(place(face[(side + 1) % 3]), place(face[side])));
-            let Some(&[(other, other_side)]) = other.map(Vec::as_slice) else {
-                out.push(1.0);
-                continue;
-            };
-            let (a, b) = (normal(face), normal(&faces[other]));
-            let far = points[faces[other][(other_side + 2) % 3] as usize] - points[face[side] as usize];
-            let is_outward = a.dot(far) < 0.0;
-            out.push(if is_outward { ((1.0 + a.dot(b)) / 2.0).clamp(0.0, 1.0).sqrt() } else { 1.0 });
-        }
-    }
-    out
 }
 
 impl Mesh {
@@ -667,6 +747,8 @@ impl Mesh {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
     use crate::store::Store;
 

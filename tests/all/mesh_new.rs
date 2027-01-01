@@ -1,6 +1,6 @@
 //! Checks that mesh files made from nothing are like the game's own.
 use crate::store;
-use bf2042_explorer::{bytes, kinds, mesh::{Mesh, Shape}, mesh_new::{self, Level}, model::Model};
+use bf2042_explorer::{bytes, kinds, mesh::{Mesh, Shape}, material::Surface, mesh_new::{self, Level, Part}, model::Model};
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 
@@ -60,7 +60,7 @@ fn the_games_plain_meshes_can_be_made_again_from_nothing() {
         });
         if !is_plain { return None }
         let shapes = old.lods.iter().map(|lod| lod.shapes_in(&store.chunk(&lod.chunk).ok()??).ok()?.into_iter().next().map(|s| (s.name.clone(), model(&s)))).collect::<Option<Vec<_>>>()?;
-        let levels: Vec<Level> = shapes.iter().map(|(name, model)| Level { sections: vec![(name, model)] }).collect();
+        let levels: Vec<Level> = shapes.iter().map(|(name, model)| Level { parts: vec![Part { name, surface: Surface::Solid, material: 0, model }] }).collect();
         let ids: Vec<_> = old.lods.iter().map(|lod| lod.chunk).collect();
         let new = mesh_new::build(&entry.path, &levels, &ids).unwrap();
         if new.file.len() != raw.len() { return Some(vec![format!("size {:+}", new.file.len() as i64 - raw.len() as i64)]) }
@@ -77,4 +77,25 @@ fn the_games_plain_meshes_can_be_made_again_from_nothing() {
     println!("{same} of {} the same to the byte but for their own numbers; one that is not: {example:?}", results.len());
     // the others have a wider vertex, or a flag of their own
     assert!(same * 100 > results.len() * 90);
+}
+
+#[test]
+fn the_scale_of_a_picture_is_what_the_game_wrote() {
+    let Some(store) = store() else { return };
+    let (one_in, scale_at, name_at) = (5, 0x3c, 8);
+    let files = store.index.entries.iter().filter(|e| store.kind(e) == kinds::MESH && e.path.contains("/props/")).step_by(one_in);
+    let scales: Vec<(f32, f32)> = files.filter_map(|entry| {
+        let raw = store.read(entry).ok()?;
+        let lod = Mesh::parse(&raw).ok()?.lods.into_iter().next()?;
+        let section = lod.sections.iter().find(|section| !section.name.is_empty())?;
+        let shape = lod.shapes_in(&store.chunk(&lod.chunk).ok()??).ok()?.into_iter().next().filter(|shape| !shape.uvs.is_empty())?;
+        let model = model(&shape);
+        let new = mesh_new::build("a/b", &[Level { parts: vec![Part { name: "Part", surface: Surface::Solid, material: 0, model: &model }] }], &[[1; 16]]).ok()?;
+        let ours = Mesh::parse(&new.file).unwrap().lods[0].sections[0].at();
+        assert!(bytes::u64_le(&new.file, ours + name_at).unwrap() > 0);
+        Some((bytes::f32_le(&new.file, ours + scale_at).unwrap(), bytes::f32_le(&raw, section.at() + scale_at).unwrap()))
+    }).collect();
+    let near = scales.iter().filter(|(ours, game)| (ours / game - 1.0).abs() < 0.25).count();
+    println!("{near} of {} within a quarter", scales.len());
+    assert!(near * 100 > scales.len() * 80);
 }

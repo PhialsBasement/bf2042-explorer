@@ -1,18 +1,24 @@
 //! Textures: a small header resource, with the pixels in a chunk.
 use half::f16;
-use image::{imageops, RgbaImage};
+use image::{imageops, Rgb32FImage, RgbaImage};
 
 use crate::archive::Guid;
+use crate::archives::stored_start;
 use crate::store::Store;
-use crate::{bc7, bytes, Error, Result};
+use crate::streaming::Group;
+use crate::{bc6h, bc7, bytes, Error, Result};
 
 const FORMAT_AT: usize = 12;
+/// The format for light, which can be brighter than white.
+const LIGHT: u32 = 64;
 const MIP_LIMIT: usize = 15;
 const HEADER_SIZE: usize = 116;
 const FILE_SIZE: usize = 144;
 /// The name of the group that sets its quality has this much room.
 const GROUP_SIZE: usize = 16;
 const KIND_3D: u32 = 2;
+/// In BC7.
+const BLOCK_BYTES: usize = 16;
 /// Anything larger is a damaged header.
 const SIDE_LIMIT: usize = 16384;
 
@@ -114,21 +120,39 @@ impl Texture {
     /// The file of a new texture, all of whose pixels are in one chunk of its
     /// bundle.
     pub fn header(&self, path: &str, group: &str) -> Vec<u8> {
+        self.file(path, group, 0, 0)
+    }
+
+    /// The same for one whose largest versions are only loaded up close, and
+    /// where in its chunk the rest starts, in bytes. None for one that is too
+    /// small for that.
+    pub fn streamed_header(&self, path: &str, group: &Group) -> Result<Option<(Vec<u8>, u32)>> {
+        if self.slices != 1 {
+            return Err(Error::new("textures with several slices cannot be streamed yet"));
+        }
+        let skipped = group.skipped(&self.mips);
+        let start = self.mips[..skipped].iter().sum::<usize>();
+        let start = u32::try_from(start).map_err(|_| Error::new("the texture is too large"))?;
+        Ok((skipped > 0).then(|| (self.file(path, group.name, skipped as u8, group.mark), start)))
+    }
+
+    fn file(&self, path: &str, group: &str, skipped: u8, mark: u32) -> Vec<u8> {
         let mut out = Vec::new();
         let start = |mip: usize| self.mips.iter().take(mip).sum::<usize>();
         // where the second and third mip start, once stored
         for mip in [1, 2] {
-            let at = if self.mips.len() > mip { crate::overlay::stored_start(start(mip)) } else { 0 };
+            let at = if self.mips.len() > mip { stored_start(start(mip)) } else { 0 };
             out.extend((at as u32).to_le_bytes());
         }
         for word in [self.kind, self.format.0, 0] {
             out.extend(word.to_le_bytes());
         }
-        for side in [1, self.width, self.height, 1, self.slices] {
+        // the first says the same as the fifth byte of the bundle's meta
+        for side in [usize::from(skipped > 0), self.width, self.height, 1, self.slices] {
             out.extend((side as u16).to_le_bytes());
         }
-        out.extend([self.mips.len() as u8, 0]);
-        out.extend([0; 4]);
+        out.extend([self.mips.len() as u8, skipped]);
+        out.extend(mark.to_le_bytes());
         out.extend(self.chunk);
         out.extend((0..MIP_LIMIT).flat_map(|i| (self.mips.get(i).copied().unwrap_or(0) as u32).to_le_bytes()));
         out.extend((start(self.mips.len()) as u32).to_le_bytes());
@@ -142,25 +166,52 @@ impl Texture {
 
     /// A new texture with this picture: its description and its pixels.
     pub fn new(image: &RgbaImage, is_colour: bool, chunk: Guid) -> Result<(Texture, Vec<u8>)> {
+        let texture = Texture::like(image, is_colour, chunk)?;
+        let data = texture.encode(image)?;
+        Ok((texture, data))
+    }
+
+    /// The description of a new texture for this picture, without its pixels.
+    pub fn like(image: &RgbaImage, is_colour: bool, chunk: Guid) -> Result<Texture> {
         let number = if is_colour { 67 } else { 66 };
         let format = *FORMATS.iter().find(|f| f.0 == number).ok_or_else(|| Error::new("no such format"))?;
-        let (width, height) = (image.width().next_power_of_two(), image.height().next_power_of_two());
-        if width as usize > SIDE_LIMIT || height as usize > SIDE_LIMIT {
-            return Err(Error::new("the picture is too large"));
+        if image.width().max(image.height()) as usize > SIDE_LIMIT || image.width().min(image.height()) == 0 {
+            return Err(Error::new(format!("a picture cannot be {} by {}", image.width(), image.height())));
         }
-        let mut now = resized(image, width, height);
-        let (mut mips, mut data) = (Vec::new(), Vec::new());
-        loop {
-            let mip = bc7::encode(&now);
-            mips.push(mip.len());
-            data.extend(mip);
-            if now.width() == 1 && now.height() == 1 {
-                break;
+        let (width, height) = (nearest_power_of_two(image.width()) as usize, nearest_power_of_two(image.height()) as usize);
+        let count = width.max(height).ilog2() + 1;
+        let mip = |mip: u32| (width >> mip).max(1).div_ceil(4) * (height >> mip).max(1).div_ceil(4) * BLOCK_BYTES;
+        Ok(Texture { kind: 0, format, width, height, slices: 1, mips: (0..count).map(mip).collect(), chunk })
+    }
+
+    /// The pixels that show `image` in this texture, in BC7.
+    pub fn encode(&self, image: &RgbaImage) -> Result<Vec<u8>> {
+        let half = |side: u32| (side / 2).max(1);
+        let mut data = Vec::with_capacity(self.mips.iter().sum());
+        let mut now = resized(image, self.width as u32, self.height as u32);
+        for (number, &size) in self.mips.iter().enumerate() {
+            if number > 0 {
+                now = resized(&now, half(now.width()), half(now.height()));
             }
-            now = resized(&now, (now.width() / 2).max(1), (now.height() / 2).max(1));
+            let mip = bc7::encode(&now);
+            if mip.len() != size {
+                return Err(Error::new("a mip came out the wrong size"));
+            }
+            data.extend(mip);
         }
-        let texture = Texture { kind: 0, format, width: width as usize, height: height as usize, slices: 1, mips, chunk };
-        Ok((texture, data))
+        Ok(data)
+    }
+
+    /// A new texture with a picture of light, such as a sky. It has no smaller
+    /// versions, as the game's skies have none.
+    pub fn of_light(image: &Rgb32FImage, chunk: Guid) -> Result<(Texture, Vec<u8>)> {
+        let (width, height) = (image.width() as usize, image.height() as usize);
+        if !width.is_power_of_two() || !height.is_power_of_two() || width.max(height) > SIDE_LIMIT {
+            return Err(Error::new(format!("a picture of light cannot be {width} by {height}")));
+        }
+        let format = *FORMATS.iter().find(|f| f.0 == LIGHT).ok_or_else(|| Error::new("no such format"))?;
+        let data = bc6h::encode(image);
+        Ok((Texture { kind: 0, format, width, height, slices: 1, mips: vec![data.len()], chunk }, data))
     }
 
     /// The header and data that show `image` in this texture's place, at the
@@ -175,17 +226,7 @@ impl Texture {
         if texture.slices != 1 {
             return Err(Error::new("textures with several slices cannot be repainted yet"));
         }
-        let half = |side: u32| (side / 2).max(1);
-        let mut data = Vec::new();
-        let mut now = resized(image, texture.width as u32, texture.height as u32);
-        for &size in &texture.mips {
-            let mip = bc7::encode(&now);
-            if mip.len() != size {
-                return Err(Error::new("a mip came out the wrong size"));
-            }
-            data.extend(mip);
-            now = resized(&now, half(now.width()), half(now.height()));
-        }
+        let data = texture.encode(image)?;
         let mut header = raw.to_vec();
         header[FORMAT_AT..FORMAT_AT + 4].copy_from_slice(&u32::to_le_bytes(format));
         Ok((header, data))
@@ -332,6 +373,13 @@ impl Texture {
         }
         out
     }
+}
+
+/// A picture just above a power would take four times the room for nothing.
+fn nearest_power_of_two(side: u32) -> u32 {
+    let above = side.next_power_of_two();
+    let below = (above / 2).max(1);
+    if side - below < above - side { below } else { above }
 }
 
 /// Light from 0 to 1 as a byte; brighter light is clipped.

@@ -3,7 +3,7 @@
 //! model and pictures alone.
 use std::path::Path;
 
-use bf2042_explorer::{boxes::Bounds, ebx_write::Draft, kinds, model::Model, scenery::{self, Level, Look, NewObject, Place, Source}, stack::Writer, store::Store, Error, Result};
+use bf2042_explorer::{boxes::Bounds, ebx_write::Draft, kinds, model::Model, scenery::{self, Level, Look, NewObject, Place, Source, Surface}, stack::Writer, store::Store, Error, Result};
 use glam::{Mat3, Vec3};
 use image::RgbaImage;
 
@@ -58,7 +58,7 @@ fn look(name: &str, picture: &Path) -> Result<Look> {
     let mut colour: RgbaImage = image::open(picture).map_err(|e| Error::new(e.to_string()))?.into_rgba8();
     // alpha holds how smooth the surface is
     colour.pixels_mut().for_each(|p| p.0[3] = SMOOTHNESS);
-    Ok(Look { name: name.to_owned(), colour, normal: None })
+    Ok(Look { name: name.to_owned(), kind: Surface::Solid, colour, normal: None, shine: None, glow: None })
 }
 
 /// One beside each base, on the side of the nearest objective and looking
