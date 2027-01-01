@@ -18,8 +18,12 @@ mod object;
 mod overlay;
 mod physics;
 mod scenery;
+mod briefing;
+mod soldiers;
+mod vehicles;
 mod streaming;
 mod table;
+mod teams;
 mod terrain;
 
 use std::sync::OnceLock;

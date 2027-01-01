@@ -39,6 +39,7 @@ use crate::archive::{Guid, MODS};
 use crate::archives::Data;
 use crate::bundle_list::{Resource, Wanted};
 use crate::names::Names;
+use crate::new_map::names;
 use crate::overlay::{self, MapChanges, New, Overlay};
 use crate::store::Store;
 use crate::texture::Texture;
@@ -59,6 +60,10 @@ const MAP: &str = "map";
 /// Of a map's file: its stock map, its title, its modes, its place, and the
 /// folder of its pictures for the menu.
 const ART_LINE: usize = 4;
+/// The folder of its teams, then their factions. What is behind
+/// those is for the server.
+const SIDES_LINE: usize = 5;
+const SIDES_WORDS: usize = 3;
 const ONLY: &str = "only.files";
 const BUNDLE: &str = "bundle";
 /// An info file holds an id of this many bytes, then the meta.
@@ -78,6 +83,8 @@ enum Target {
     Map(String),
     /// All that a new map has.
     Only,
+    /// What the bots and squads of its factions are called.
+    Names,
     /// Something of that map alone, by its name in small letters.
     InMap(String, Box<Target>),
     /// A bundle that the stock map does not have.
@@ -233,10 +240,11 @@ fn fill(store: &Store, stacked: Stacked, live: &Path, draft: &Path, mods: &[Stri
                 let line = |number: usize| text.lines().nth(number).map(str::trim).filter(|line| !line.is_empty());
                 let mut changes = changes.remove(&name.to_lowercase()).unwrap_or_default();
                 changes.art = line(ART_LINE).map(str::to_owned);
+                changes.sides = line(SIDES_LINE).into_iter().flat_map(str::split_whitespace).take(SIDES_WORDS).map(str::to_owned).collect();
                 overlay.map(&store.archive, line(0).unwrap_or_default(), &name, changes)?;
             }
             Target::Bundle(_) | Target::Loose(_) => return Err(Error::new("only a new map can have bundles and loose chunks of its own")),
-            Target::InMap(..) | Target::Only => {}
+            Target::InMap(..) | Target::Only | Target::Names => {}
         }
     }
     if let Some(map) = changes.keys().next() {
@@ -250,6 +258,7 @@ fn change_map(change: &mut MapChanges, target: Target, data: Data) -> Result<()>
         Target::New(bundle, file, info) => change.added.push((bundle, new_file(*file, &info)?, data)),
         Target::File(resource, path) => drop(change.changed.insert((resource, path), data.load()?.into_owned())),
         Target::Only => change.only = Some(wanted_files(&String::from_utf8_lossy(&data.load()?))?),
+        Target::Names => change.names = serde_json::from_slice(&data.load()?).map_err(|e| Error::new(format!("{}: {e}", names::FILE)))?,
         Target::Bundle(name) => change.bundles.push(name),
         Target::Loose(guid) => change.loose.push((guid, data)),
         _ => return Err(Error::new("a new map can only have files of its own")),
@@ -282,6 +291,7 @@ fn label(store: &Store, target: &Target) -> String {
         Target::Map(name) => name.clone(),
         Target::InMap(_, file) => label(store, file),
         Target::Only => ONLY.to_owned(),
+        Target::Names => names::FILE.to_owned(),
         Target::Bundle(name) => name.clone(),
         Target::Loose(guid) => bytes::hex(guid),
         Target::Chunk(guid) => store
@@ -295,7 +305,11 @@ fn read(store: &Store, folder: &Path, file: &Path) -> Result<Vec<(Target, Data)>
     let inside = file.strip_prefix(folder).map_err(|e| Error::new(e.to_string()))?;
     let inside = inside.to_string_lossy().replace('\\', "/").to_lowercase();
     if let Some((map, rest)) = inside.strip_prefix(MAPS).and_then(|rest| rest.split_once('/')) {
-        let targets = if rest == ONLY { vec![(Target::Only, Data::File(file.to_owned()))] } else { read_as(store, rest, file)? };
+        let targets = match rest {
+            ONLY => vec![(Target::Only, Data::File(file.to_owned()))],
+            names::FILE => vec![(Target::Names, Data::File(file.to_owned()))],
+            _ => read_as(store, rest, file)?,
+        };
         return Ok(targets.into_iter().map(|(target, data)| (Target::InMap(map.to_owned(), Box::new(target)), data)).collect());
     }
     read_as(store, &inside, file)
@@ -528,6 +542,12 @@ impl Writer {
     /// A file's raw bytes, of one of the names in `kinds`.
     pub fn file(&self, path: &str, kind: &str, data: &[u8]) -> Result<()> {
         self.save(&format!("{path}.{}", kinds::extension(kind)), data)
+    }
+
+    /// What bots and squads are called, by the faction.
+    pub fn names(&self, names: &names::All) -> Result<()> {
+        let data = serde_json::to_vec_pretty(names).map_err(|e| Error::new(format!("{}: {e}", names::FILE)))?;
+        self.save(names::FILE, &data)
     }
 
     /// Say all that a new map has.

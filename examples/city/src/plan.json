@@ -12,6 +12,10 @@
     "large": "large.png",
     "loading": "loading.png"
   },
+  "factions": [
+    { "id": "QuandalianKingdom", "name": "Quandalian Kingdom", "short": "QK", "emblem": "quandalia.svg" },
+    { "id": "Tungtungania", "name": "Tungtungania", "short": "TT", "emblem": "tungtungania.svg" }
+  ],
   "minimap": "minimap.png",
   "terrain": true,
   "sea": { "level": 257, "dry": [224, 872, 576, 1032] }

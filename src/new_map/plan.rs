@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use super::teams::{faction_number, GAME_FACTIONS};
 use crate::{Error, Result};
 
 /// A map's name has this many letters, like the stock map its tables are from.
@@ -14,6 +15,10 @@ const MIN_RADIUS: f32 = 5.0;
 const MAX_RADIUS: f32 = 100.0;
 const NAME_LENGTH: usize = 8;
 const TEAMS: usize = 2;
+/// The game's own bases have up to 40.
+const PARKS_LIMIT: usize = 40;
+/// Levels of detail that the game has for a soldier.
+const BODIES_LIMIT: usize = 5;
 /// The game keeps levels inside this, in metres from the middle.
 const WORLD_LIMIT: f32 = 2048.0;
 /// The game's own largest part of a map has 935 objects.
@@ -55,6 +60,10 @@ pub struct Plan {
     /// large map.
     #[serde(default)]
     pub minimap: Option<String>,
+    /// Who fights, in the order of the bases. Without this it
+    /// is the US and RU.
+    #[serde(default)]
+    pub factions: Option<[Faction; TEAMS]>,
     /// One for each team.
     pub bases: Vec<Base>,
     /// A to J, in order. Their zones need a terrain.
@@ -107,6 +116,68 @@ pub enum Mode {
     #[default]
     ConquestSmall0,
     Conquest0,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Faction {
+    /// In plain letters. The game's number for it is made from
+    /// this, so it should not change later.
+    pub id: String,
+    /// What players see, such as `United States`.
+    pub name: String,
+    /// The same in a few letters, such as `US`.
+    pub short: String,
+    /// Its flag, a square SVG file beside the plan with plain
+    /// colours.
+    pub emblem: String,
+    /// A JSON file beside the plan with what its bots and squads
+    /// are called. Without this they have American names.
+    #[serde(default)]
+    pub names: Option<String>,
+    /// What its commander says before the round, in up to four
+    /// parts. Without this it says nothing then.
+    #[serde(default)]
+    pub briefing: Vec<Briefing>,
+    /// What all its soldiers look like. Without this they are
+    /// the game's specialists.
+    #[serde(default)]
+    pub soldier: Option<Soldier>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Briefing {
+    /// A WAV file beside the plan, of 16 bits with one channel
+    /// at 48 kHz.
+    pub sound: String,
+    /// Its subtitles.
+    pub text: String,
+}
+
+/// Models are `.glb` files beside the plan, about 1.8 m tall.
+/// Their bones have the names of the game's, such as `LeftArm`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Soldier {
+    /// The whole soldier, one for each level of detail, with the
+    /// finest first.
+    pub bodies: Vec<String>,
+    /// What players see of themselves.
+    pub arms: String,
+    /// The PNG picture that all of these are drawn with.
+    pub picture: String,
+    #[serde(default)]
+    pub carries: Option<Carried>,
+}
+
+/// A thing that is fixed to one bone. Its model stands where it
+/// is on the game's soldier at rest.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Carried {
+    pub model: String,
+    pub bone: String,
 }
 
 /// Pictures are PNG files beside the plan.
@@ -176,6 +247,38 @@ pub struct Base {
     /// The corners of its zone on the map, as x and z.
     #[serde(default)]
     pub zone: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub vehicles: Vehicles,
+}
+
+/// Where vehicles of each sort appear. Those without a place all
+/// appear at the base itself.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct Vehicles {
+    /// Aircraft appear in flight, so these are in the air.
+    pub planes: Vec<Park>,
+    pub helicopters: Vec<Park>,
+    pub heavy: Vec<Park>,
+    pub light: Vec<Park>,
+    /// On the sea or on its shore.
+    pub amphibious: Vec<Park>,
+}
+
+impl Vehicles {
+    pub fn all(&self) -> impl Iterator<Item = &Park> {
+        [&self.planes, &self.helicopters, &self.heavy, &self.light, &self.amphibious].into_iter().flatten()
+    }
+}
+
+/// A place for one vehicle.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Park {
+    pub at: [f32; 3],
+    /// Where it looks, in degrees clockwise from the north. The
+    /// north is where z gets smaller.
+    pub facing: f32,
 }
 
 /// A part of the map that is held by who has its flags.
@@ -263,8 +366,37 @@ impl Plan {
         if self.bases.iter().any(|base| base.spawns == 0 || base.spawns > SPAWN_LIMIT) {
             return Err(Error::new(format!("a base has from 1 to {SPAWN_LIMIT} spawns")));
         }
+        for base in &self.bases {
+            let parks: Vec<&Park> = base.vehicles.all().collect();
+            let is_wrong = |park: &&&Park| !park.facing.is_finite() || park.at.iter().any(|metres| !metres.is_finite() || metres.abs() > WORLD_LIMIT);
+            if let Some(park) = parks.iter().find(is_wrong) {
+                return Err(Error::new(format!("no vehicle can be at {:?}", park.at)));
+            }
+            if parks.len() > PARKS_LIMIT {
+                return Err(Error::new(format!("a base has at most {PARKS_LIMIT} places for vehicles, and this has {}", parks.len())));
+            }
+        }
         if self.menu.as_ref().is_some_and(|menu| menu.place.trim().is_empty() || menu.place.contains('\n')) {
             return Err(Error::new("the place has to be one line"));
+        }
+        if let Some([one, other]) = &self.factions {
+            for faction in [one, other] {
+                if !is_plain(&faction.id) {
+                    return Err(Error::new(format!("{:?} is no id for a faction", faction.id)));
+                }
+                if [&faction.name, &faction.short].iter().any(|text| text.trim().is_empty() || text.contains('\n')) {
+                    return Err(Error::new(format!("{} needs a name and a short one, each of one line", faction.id)));
+                }
+                if faction.soldier.as_ref().is_some_and(|soldier| soldier.bodies.is_empty() || soldier.bodies.len() > BODIES_LIMIT) {
+                    return Err(Error::new(format!("the soldier of {} needs 1 to {BODIES_LIMIT} bodies", faction.id)));
+                }
+                if GAME_FACTIONS.contains(&faction_number(&faction.id)) {
+                    return Err(Error::new(format!("{} is a faction of the game", faction.id)));
+                }
+            }
+            if faction_number(&one.id) == faction_number(&other.id) {
+                return Err(Error::new("the two factions need ids of their own"));
+            }
         }
         if let Some(sea) = &self.sea {
             sea.check()?;

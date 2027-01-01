@@ -189,6 +189,7 @@ pub fn lists(files: &Files, mode: Mode, own: &Worlds, left_out: &HashSet<Guid>) 
                 let added: &[_] = match end {
                     REGISTRY if world == LIKE => &own.areas,
                     REGISTRY if world == mode.file() => &own.front,
+                    UNLOCKS if world == LIKE => &own.unlocks,
                     _ => &[],
                 };
                 let list = trim(files, &path, own, left_out, added)?;

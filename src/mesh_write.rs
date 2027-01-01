@@ -170,8 +170,17 @@ fn encode(usage: u8, format: u8, row: &Vertex) -> Result<Vec<u8>> {
     let [nx, ny, nz] = row.normal;
     let heaviest = row.bones[WEIGHTS_PER_VERTEX - 1];
     let bones = |rows: [u16; 4]| rows.iter().flat_map(|b| b.to_le_bytes()).collect();
+    let floats = |rows: &[f32]| rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+    // what players see of themselves has finer points, and both
+    // directions of the picture, which run against it
+    let [tx, ty, tz, side] = row.tangent;
+    let other = Vec3::from(row.normal).cross(Vec3::new(tx, ty, tz)) * -side;
     Ok(match (usage, format) {
         (0x01, 0x08) => halves(&[x, y, z, 1.0]),
+        (0x01, 0x03) => floats(&[x, y, z]),
+        (0x07, 0x08) => halves(&[tx, ty, tz, 1.0]),
+        (0x08, 0x08) => halves(&[other.x, other.y, other.z, 1.0]),
+        (0x21 | 0x22, 0x02) => floats(&row.uv),
         (0x02, 0x17) => bones(row.bones),
         (0x03, 0x17) => bones([heaviest; 4]),
         (0x04, 0x0d) => row.weights.to_vec(),

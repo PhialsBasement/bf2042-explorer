@@ -8,6 +8,8 @@ use glam::Vec3;
 use super::plan::{Base, Plan};
 use super::front::{self, Front, Outline};
 use super::looks::Minimap;
+use super::teams::Teams;
+use super::vehicles::Spot;
 use super::{sea, terrain};
 use super::{id_of, is_a, ordered_ids, Files, FOLDER, LIKE, POINTER_SIZE};
 use crate::archive::Guid;
@@ -84,6 +86,8 @@ const TRANSFORM_AT: usize = 32;
 const ROW_SIZE: usize = 16;
 const TRANSFORM_SIZE: usize = 4 * ROW_SIZE;
 const SPAWN_NUMBER_AT: usize = 96;
+/// Of free ones, the game takes one with the highest.
+const SPAWN_PRIORITY_AT: usize = 104;
 /// What the game's own spawn points have when they have no number.
 const NO_NUMBER: f32 = -1.0;
 /// From the rules to where the deploy screen is seen from.
@@ -119,10 +123,14 @@ pub struct Worlds {
     /// What became of the objects that were taken over: the file and id that
     /// each had, and has now.
     pub moved: HashMap<(Guid, Guid), (Guid, Guid)>,
-    /// The ids of the objects in the level that place its areas.
+    /// The ids of the objects in the level that place its areas,
+    /// and of its soldiers.
     pub areas: Vec<(Guid, Guid)>,
-    /// The same of the sectors and flags in the world of the rules.
+    /// The same of the sectors and flags in the world of the
+    /// rules.
     pub front: Vec<(Guid, Guid)>,
+    /// What the soldiers unlock.
+    pub unlocks: Vec<(Guid, Guid)>,
 }
 
 impl Worlds {
@@ -202,13 +210,15 @@ struct Draw<'a> {
     /// A spawn point to make new ones like.
     spawn: Option<(&'a Draft, usize)>,
     bases: &'a [Base],
+    /// Where the vehicles of each base appear.
+    spots: &'a [Vec<Spot>],
     /// What the map's things take up.
     reach: Bounds,
 }
 
 /// `scenery` is a level file that has only the scenery of the new one, and
 /// `reach` is what the map's things take up.
-pub fn write(files: &Files, plan: &Plan, reach: Bounds, scenery: &Draft, sky: (Guid, Guid), terrain: Option<&Draft>, minimap: Option<&Minimap>, front: Option<&Front>) -> Result<Worlds> {
+pub fn write(files: &Files, plan: &Plan, reach: Bounds, scenery: &Draft, sky: (Guid, Guid), terrain: Option<&Draft>, minimap: Option<&Minimap>, front: Option<&Front>, spots: &[Vec<Spot>], teams: Option<&Teams>) -> Result<Worlds> {
     let mode = plan.mode.file();
     let mut out = Worlds::default();
 
@@ -238,10 +248,11 @@ pub fn write(files: &Files, plan: &Plan, reach: Bounds, scenery: &Draft, sky: (G
     }
     let mut replaced = vec![(old_sky, Some(sky))];
     replaced.extend(minimap.map(|minimap| (minimap.replaced.0, Some(minimap.replaced.1))));
+    replaced.extend(teams.map(|teams| (teams.setup.0, Some(teams.setup.1))));
     let light = light_grid(files)?;
     placed.push((&light, find(&light, LIGHT_GRID)?));
     let for_all = (0..scenery.len()).filter(|&object| FOR_ALL.iter().any(|kind| is_a(scenery, object, kind))).map(|object| (scenery, object)).collect();
-    let level = Draw { name: LIKE.to_owned(), main: scenery, placed, links, for_all, front: None, spawn: None, bases: &[], reach };
+    let level = Draw { name: LIKE.to_owned(), main: scenery, placed, links, for_all, front: None, spawn: None, bases: &[], spots: &[], reach };
     level.write(files, plan, &replaced, &mut out)?;
     out.place_areas(plan)?;
 
@@ -249,7 +260,7 @@ pub fn write(files: &Files, plan: &Plan, reach: Bounds, scenery: &Draft, sky: (G
     let logic = files.open(&format!("{FOLDER}/gameplay_global_schematic"))?;
     let mut placed = vec![(&gameplay, world(&gameplay, mode)?)];
     placed.extend((1..logic.len()).map(|object| (&logic, object)));
-    Draw { name: GAMEPLAY.to_owned(), main: &gameplay, placed, links: Vec::new(), for_all: Vec::new(), front: None, spawn: None, bases: &[], reach }.write(files, plan, &[], &mut out)?;
+    Draw { name: GAMEPLAY.to_owned(), main: &gameplay, placed, links: Vec::new(), for_all: Vec::new(), front: None, spawn: None, bases: &[], spots: &[], reach }.write(files, plan, &[], &mut out)?;
 
     let rules = files.open(&format!("{FOLDER}/{mode}"))?;
     let layers = layers(files, &rules)?;
@@ -266,7 +277,13 @@ pub fn write(files: &Files, plan: &Plan, reach: Bounds, scenery: &Draft, sky: (G
     if spawn.is_none() {
         return Err(Error::new("the rules have no spawn points"));
     }
-    Draw { name: mode.to_owned(), main: &rules, placed, links: Vec::new(), for_all: Vec::new(), front, spawn, bases: &plan.bases, reach }.write(files, plan, &[], &mut out)?;
+    let replaced: Vec<_> = teams.iter().map(|teams| (teams.teams.0, Some(teams.teams.1))).collect();
+    Draw { name: mode.to_owned(), main: &rules, placed, links: Vec::new(), for_all: Vec::new(), front, spawn, bases: &plan.bases, spots, reach }.write(files, plan, &replaced, &mut out)?;
+    if let Some(teams) = teams {
+        out.moved.extend(teams.moved.iter().copied());
+        out.areas.extend(&teams.in_level);
+        out.unlocks.extend(&teams.unlocks);
+    }
     Ok(out)
 }
 
@@ -299,7 +316,7 @@ impl Draw<'_> {
         let all = with_parts(self.placed.iter().chain(&self.for_all).copied().chain([(main, interface)]).collect())?;
         let taken = all.len();
         let first_spawn = 1 + taken;
-        let spawns: usize = self.bases.iter().map(|base| base.spawns).sum();
+        let spawns = self.bases.iter().map(|base| base.spawns).sum::<usize>() + self.spots.iter().map(Vec::len).sum::<usize>();
         let front = self.front.zip(self.spawn).map_or(Vec::new(), |(front, spawn)| front.sources(spawn));
         let first_front = first_spawn + spawns;
         let count = taken + spawns + front.len();
@@ -406,12 +423,20 @@ impl Draw<'_> {
     /// Put the bases and their spawn points in place, and link them.
     fn spawn_points(&self, file: &mut NewFile, bases: &[usize], first: usize) -> Vec<Row> {
         let mut links = Vec::new();
-        for (&number, base) in bases.iter().zip(self.bases) {
+        for ((&number, base), spots) in bases.iter().zip(self.bases).zip(self.spots) {
             file.put(number, TRANSFORM_AT, bytemuck::bytes_of(&transform(Vec3::from(base.at))));
             for at in spawn_places(base) {
                 let spawn = first + links.len();
                 put_spawn(file, spawn, at);
                 links.push(linked_row(number, spawn, &HAS_SPAWN));
+            }
+            for spot in spots {
+                let spawn = first + links.len();
+                put_spawn(file, spawn, spot.at);
+                let turned = [Vec3::Y.cross(spot.ahead), Vec3::Y, spot.ahead, spot.at].map(|row| row.extend(0.0).to_array());
+                file.put(spawn, TRANSFORM_AT, bytemuck::bytes_of(&turned));
+                file.put(spawn, SPAWN_PRIORITY_AT, &spot.priority.to_le_bytes());
+                links.push(linked_row(number, spawn, &spot.link));
             }
         }
         links
@@ -603,7 +628,7 @@ mod tests {
     fn spawn_points_are_apart_and_around_the_middle_of_their_base() {
         let middle = Vec3::new(10.0, 50.0, -20.0);
         for spawns in [1, 5, 16] {
-            let places = spawn_places(&Base { at: middle.to_array(), spawns, zone: Vec::new() });
+            let places = spawn_places(&Base { at: middle.to_array(), spawns, zone: Vec::new(), vehicles: Default::default() });
             assert_eq!(places.len(), spawns);
             for (i, a) in places.iter().enumerate() {
                 assert!(places[i + 1..].iter().all(|b| a.distance(*b) >= BETWEEN_SPAWNS), "{spawns} spawns");

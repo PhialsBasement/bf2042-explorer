@@ -106,3 +106,20 @@ fn a_bone_the_mesh_never_used_is_replaced_by_its_neighbour() {
     assert_eq!(model.influences[0], [(neck, 1.0)]);
     assert_eq!(model.influences[1], [(HIPS, 1.0)]);
 }
+
+/// A bone of the knee is nearer, but stays with the thigh, so
+/// that feet came off as soon as a soldier ran.
+#[test]
+fn a_shin_stays_with_its_foot() {
+    let Some(store) = store() else { return };
+    let file = store.find(SOLDIER, kinds::EBX).unwrap();
+    let soldier = Skeleton::parse(&store.read(&store.index.entries[file]).unwrap()).unwrap();
+    for side in ["Left", "Right"] {
+        let bone = |name: &str| soldier.number(&format!("{side}{name}")).unwrap();
+        let used = ["KneeUp", "KneeRoll", "KneeLow", "UpLegRoll", "Foot", "ToeBase"].map(bone);
+        let mut model = triangle();
+        model.influences = vec![vec![(bone("Leg"), 1.0)], vec![(bone("UpLeg"), 1.0)], vec![(bone("Foot"), 1.0)]];
+        skeleton::restrict(&mut model, &soldier, &used.into()).unwrap();
+        assert_eq!(model.influences, [[(bone("KneeLow"), 1.0)], [(bone("UpLegRoll"), 1.0)], [(bone("Foot"), 1.0)]]);
+    }
+}

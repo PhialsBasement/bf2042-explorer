@@ -19,6 +19,8 @@ which are yours to choose:
 - `sky.hdr`, the picture of the sky. The main README says where to get one.
 - `minimap.png`, `pin.png`, `small.png`, `large.png` and `loading.png`, in the
   sizes the main README lists. Or take `minimap` and `menu` out of `map.json`.
+- `quandalia.svg` and `tungtungania.svg`, the flags of its two factions. Or take
+  `factions` out, for the US and RU.
 
 Now make the map and install it, from the explorer's folder:
 

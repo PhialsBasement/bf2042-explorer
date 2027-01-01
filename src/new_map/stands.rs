@@ -18,7 +18,7 @@ const FLAT: f32 = 0.35;
 const WALL: f32 = 0.5;
 
 /// Where a face is above or below a place.
-fn height_at(face: &Face, place: Vec2) -> Option<f32> {
+pub(super) fn height_at(face: &Face, place: Vec2) -> Option<f32> {
     let [a, b, c] = *face;
     let (ab, ac, ap) = (b - a, c - a, place - Vec2::new(a.x, a.z));
     let whole = ab.x * ac.z - ac.x * ab.z;

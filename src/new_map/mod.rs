@@ -6,6 +6,7 @@
 //! the tables that the game compiled for them.
 mod area;
 mod blocks;
+pub mod briefing;
 mod carry;
 mod far;
 mod level;
@@ -19,8 +20,12 @@ mod looks;
 mod paths;
 mod sea;
 mod sky;
+mod soldiers;
 mod stands;
+pub mod names;
+pub(crate) mod teams;
 mod terrain;
+mod vehicles;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -39,6 +44,7 @@ use crate::store::Store;
 use crate::{kinds, navmesh, Error, Result};
 use depths::{Depths, Face};
 use plan::{Mode, Object, Plan, Shape};
+pub use teams::{add_to_menu, faction_number};
 
 /// The stock map that the compiled tables are read from: the game's shaders,
 /// animations and materials, which every map has a copy of. New maps have a
@@ -172,9 +178,10 @@ pub fn make(store: &Store, plan: &Plan, folder: &Path, output: &Writer) -> Resul
     let art = own_path("menu");
     let menu = plan.menu.as_ref().map(|menu| looks::menu(&files, menu, folder, &art)).transpose()?;
     let minimap = plan.minimap.as_ref().map(|name| looks::minimap(&files, folder, name, &own_path("minimap"))).transpose()?;
+    let tops = objects.iter().flat_map(|(object, places)| places.iter().flat_map(|place| level_face(object.bounds(), place, true)));
+    let floors: Vec<Face> = solid.iter().copied().chain(tops).collect();
+    let spots = vehicles::spots(&plan.bases, &floors, plan.sea.as_ref())?;
     let front = (!plan.sectors.is_empty()).then(|| {
-        let tops = objects.iter().flat_map(|(object, places)| places.iter().flat_map(|place| level_face(object.bounds(), place, true)));
-        let floors: Vec<Face> = solid.iter().copied().chain(tops).collect();
         front::make(&files, plan, &|flag| stands::around(&floors, flag, SPAWNS_AT_FLAG))
     }).transpose()?;
     let terrain = plan.terrain.then(|| {
@@ -182,11 +189,14 @@ pub fn make(store: &Store, plan: &Plan, folder: &Path, output: &Writer) -> Resul
         let faces: Vec<Face> = solid.iter().copied().chain(bottoms).collect();
         terrain::make(&own_path("terrain"), &Depths::under(&faces, plan.sea.as_ref().map(|sea| sea.level)))
     }).transpose()?;
-    let mut own = level::write(&files, plan, reach, scenery.file(), sky.ids, terrain.as_ref().map(|terrain| &terrain.entity), minimap.as_ref(), front.as_ref())?;
+    let has = crate::common::collect_one(store, LIKE, RULES)?.files.into_keys().map(|(_, name)| name).collect();
+    let teams = teams::make(&files, plan, folder, &own_path("teams"), &has)?;
+    let team_files = || teams.iter().flat_map(|teams| teams.files.iter().chain(&teams.emblems).chain(&teams.level_files).chain(teams.soldiers.iter().flat_map(|soldier| soldier.files())));
+    let mut own = level::write(&files, plan, reach, scenery.file(), sky.ids, terrain.as_ref().map(|terrain| &terrain.entity), minimap.as_ref(), front.as_ref(), &spots, teams.as_ref())?;
     if !paths.mesh.is_empty() {
         own.set_paths(paths.ids, &paths.layers)?;
     }
-    let new_files = objects.iter().flat_map(|(object, _)| object.data()).chain(sky.files.iter().filter_map(File::data)).chain(city.data());
+    let new_files = objects.iter().flat_map(|(object, _)| object.data()).chain(sky.files.iter().filter_map(File::data)).chain(city.data()).chain(team_files().filter_map(File::data));
     let (mut wanted, left_out) = carry::wanted(&files, plan.mode, own.files().chain(new_files), RULES)?;
     if objects.is_empty() {
         wanted.files.retain(|(_, name)| *name != format!("{bundle}{}", carry::COLLISION));
@@ -195,6 +205,16 @@ pub fn make(store: &Store, plan: &Plan, folder: &Path, output: &Writer) -> Resul
     let lists = carry::lists(&files, plan.mode, &own, &left_out)?;
 
     sky.files.iter().try_for_each(|file| file.save(output, &bundle))?;
+    if let Some(teams) = &teams {
+        teams.level_files.iter().try_for_each(|file| file.save(output, &bundle))?;
+        teams.soldiers.iter().try_for_each(|soldier| soldier.save(output))?;
+        teams.changed.iter().try_for_each(|(path, data)| output.file(path, kinds::EBX, data))?;
+        teams.spoken.changed.iter().try_for_each(|(path, kind, data)| output.file(path, kind, data))?;
+        teams.spoken.chunks.iter().try_for_each(|(chunk, data)| output.loose_chunk(chunk, data))?;
+        let mode = format!("{FOLDER}/{}", plan.mode.file());
+        teams.files.iter().chain(&teams.emblems).try_for_each(|file| file.save(output, &mode))?;
+        teams.emblems.iter().try_for_each(|file| file.save(output, crate::menu::MENU_BUNDLE))?;
+    }
     objects.iter().try_for_each(|(object, _)| object.save(output, &bundle))?;
     if objects.is_empty() {
         output.file(&format!("{bundle}/meshvariationdb_win32"), kinds::EBX, &scenery.materials().to_bytes())?;
@@ -219,9 +239,18 @@ pub fn make(store: &Store, plan: &Plan, folder: &Path, output: &Writer) -> Resul
         output.file(&path, kinds::EBX, &data)?;
     }
     output.only(&wanted)?;
+    if let Some(teams) = teams.as_ref().filter(|teams| !teams.names.is_empty()) {
+        output.names(&teams.names)?;
+    }
     output.prune()?;
-    let place = plan.menu.as_ref().map_or(String::new(), |menu| format!("{}\n{art}\n", menu.place.trim()));
-    output.map(&format!("{LIKE}\n{}\n{LISTED_IN}\n{place}", plan.title.trim()))?;
+    // each line has its meaning by its place, so they all stay
+    let place = plan.menu.as_ref().map_or("\n\n".to_owned(), |menu| format!("{}\n{art}\n", menu.place.trim()));
+    let sides = plan.factions.as_ref().map_or(String::new(), |[one, other]| {
+        let soldiers = if one.soldier.is_some() { " soldiers" } else { "" };
+        format!("{} {} {}{soldiers}", own_path("teams"), one.id, other.id)
+    });
+    let texts: String =teams.iter().flat_map(|teams| &teams.texts).map(|(id, words)| format!("{id} {words}\n")).collect();
+    output.map(&format!("{LIKE}\n{}\n{LISTED_IN}\n{place}{sides}\n{texts}", plan.title.trim()))?;
     Ok(Summary {
         files: wanted.files.len(),
         objects: objects.len() + city.objects,
@@ -248,7 +277,9 @@ struct Paths {
 impl Paths {
     fn make(plan: &Plan, solid: &[Face], path: &str) -> Result<Paths> {
         let flags = plan.sectors.iter().flat_map(|sector| &sector.flags).map(|flag| flag.at);
-        let starts: Vec<Vec3> = plan.bases.iter().map(|base| base.at).chain(flags).map(Vec3::from).collect();
+        // bots have to get away from where their vehicles are
+        let parks = plan.bases.iter().flat_map(|base| base.vehicles.heavy.iter().chain(&base.vehicles.light)).map(|park| park.at);
+        let starts: Vec<Vec3> = plan.bases.iter().map(|base| base.at).chain(flags).chain(parks).map(Vec3::from).collect();
         let (mut mesh, mut layers, mut sizes, mut ways) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let all = paths::WALKERS.par_iter().map(|walker| paths::make(walker, solid, plan.sea.as_ref(), &starts)).collect::<Result<Vec<_>>>()?;
         for (walker, found) in paths::WALKERS.iter().zip(all) {

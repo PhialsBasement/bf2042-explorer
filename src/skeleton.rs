@@ -9,6 +9,7 @@ use crate::types::Types;
 use crate::{bytes, Error, Result};
 
 const POSE_SIZE: usize = 64;
+const PARENT_SIZE: usize = 4;
 /// Limbs may stretch this much to reach the game's joints.
 const STRETCH: std::ops::RangeInclusive<f32> = 0.6..=1.6;
 /// These move as one piece, so that a face or chest is not squashed.
@@ -18,6 +19,7 @@ pub struct Skeleton {
     pub names: Vec<String>,
     /// Where each bone starts when at rest.
     pub places: Vec<Vec3>,
+    parents: Vec<Option<usize>>,
     numbers: HashMap<String, usize>,
 }
 
@@ -29,12 +31,22 @@ impl Skeleton {
             Some((_, Value::List(rows))) => rows.iter().map(|v| ebx.show(v, &|_| None)).collect(),
             _ => return Err(Error::new("skeleton has no bone names")),
         };
-        let field = object
-            .kind
-            .and_then(|kind| Types::get().fields(kind).into_iter().find(|f| f.name == "ModelPose"))
-            .ok_or_else(|| Error::new("skeleton has no pose"))?;
+        let offset = |wanted: &str| {
+            let field = object.kind.and_then(|kind| Types::get().fields(kind).into_iter().find(|f| f.name == wanted));
+            field.map(|f| f.offset).ok_or_else(|| Error::new(format!("skeleton has no {wanted}")))
+        };
+        let parents = ebx
+            .rows(0, offset("Hierarchy")?, PARENT_SIZE)?
+            .into_iter()
+            // the first has none, which is -1
+            .map(|row| Ok(usize::try_from(bytes::u32_le(row, 0)? as i32).ok()))
+            .collect::<Result<Vec<_>>>()?;
+        // parents come first, so no bone hangs on itself
+        if parents.len() != names.len() || parents.iter().enumerate().any(|(bone, parent)| parent.is_some_and(|p| p >= bone)) {
+            return Err(Error::new("skeleton has bones in a wrong order"));
+        }
         let places = ebx
-            .rows(0, field.offset, POSE_SIZE)?
+            .rows(0, offset("ModelPose")?, POSE_SIZE)?
             .into_iter()
             // three axes, then the position, four numbers each
             .map(|row| Ok(Vec3::new(bytes::f32_le(row, 48)?, bytes::f32_le(row, 52)?, bytes::f32_le(row, 56)?)))
@@ -43,7 +55,12 @@ impl Skeleton {
             return Err(Error::new("skeleton pose does not match its bones"));
         }
         let numbers = names.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
-        Ok(Skeleton { names, places, numbers })
+        Ok(Skeleton { names, places, parents, numbers })
+    }
+
+    /// Whether a bone moves along with another.
+    fn hangs_on(&self, bone: usize, other: usize) -> bool {
+        std::iter::successors(Some(bone), |&b| self.parents[b]).any(|b| b == other)
     }
 
     pub fn number(&self, name: &str) -> Option<usize> {
@@ -88,8 +105,9 @@ pub fn fit(model: &mut Model, skeleton: &Skeleton) -> Result<()> {
     Ok(())
 }
 
-/// Move every weight onto bones in `used`, to the one that rests nearest.
-/// The game does not pose bones that the replaced mesh never needed.
+/// Move every weight onto bones in `used`, as the game does not
+/// pose those that the replaced mesh never needed. The nearest
+/// that hangs on a bone stands in for it, or else the nearest.
 pub fn restrict(model: &mut Model, skeleton: &Skeleton, used: &HashSet<usize>) -> Result<Vec<(usize, usize)>> {
     let side = |bone: usize| ["Left", "Right"].iter().position(|s| skeleton.names[bone].starts_with(s));
     let mut swaps: HashMap<usize, usize> = HashMap::new();
@@ -98,12 +116,18 @@ pub fn restrict(model: &mut Model, skeleton: &Skeleton, used: &HashSet<usize>) -
             continue;
         }
         let far = |other: usize| skeleton.places[bone].distance_squared(skeleton.places[other]);
-        let nearest = used
-            .iter()
-            .copied()
-            .filter(|&other| other < skeleton.names.len() && side(other) == side(bone))
+        let nearest = |is_right: &dyn Fn(usize) -> bool| {
+            let known = used.iter().copied().filter(|&other| other < skeleton.names.len() && is_right(other));
             // the number settles ties, so the result is always the same
-            .min_by(|&a, &b| far(a).total_cmp(&far(b)).then(a.cmp(&b)));
+            known.min_by(|&a, &b| far(a).total_cmp(&far(b)).then(a.cmp(&b)))
+        };
+        // arms alone have no bone in the middle
+        let is_middle = side(bone).is_none();
+        let is_same_side = |other: usize| side(other) == side(bone);
+        // the knee has one that is nearer to the shin than the
+        // shin's own, but it hangs on the thigh
+        let own = nearest(&|other| is_same_side(other) && skeleton.hangs_on(other, bone));
+        let nearest = own.or_else(|| nearest(&is_same_side)).or_else(|| is_middle.then(|| nearest(&|_| true)).flatten());
         let nearest = nearest.ok_or_else(|| Error::new(format!("nothing can stand in for {}", skeleton.names[bone])))?;
         swaps.insert(bone, nearest);
     }

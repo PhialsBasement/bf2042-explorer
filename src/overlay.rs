@@ -16,6 +16,7 @@ use crate::ebx_write::Draft;
 use crate::layout::Layout;
 use crate::map::{self, Changed, Copied, Rename};
 use crate::menu::{self, Art};
+use crate::new_map::{briefing, names, teams};
 use crate::table;
 use crate::{bytes, kinds, Error, Result};
 
@@ -80,6 +81,11 @@ pub struct MapChanges {
     pub only: Option<Wanted>,
     /// The folder of its own pictures for the menu, in the game.
     pub art: Option<String>,
+    /// The folder of its teams, then the names of the factions.
+    /// Empty for the US and RU.
+    pub sides: Vec<String>,
+    /// What the bots and squads of those are called.
+    pub names: names::All,
 }
 
 /// A map's table, still to be written.
@@ -180,6 +186,16 @@ impl Overlay {
         self.describe(archive, &rename, name, art.as_ref())?;
         self.edit_menu(archive, MENU_RECORDS, &mut |file| menu::add_record(file, like, name, art.as_ref()))?;
         self.edit_menu(archive, LOADING_SCREENS, &mut |file| menu::add_loading_screen(file, &rename, name, art.as_ref()).map(|_| true))?;
+        if let [folder, factions @ ..] = changes.sides.as_slice() {
+            for (side, faction) in factions.iter().enumerate() {
+                self.edit_menu(archive, teams::MENU_LIST, &mut |file| teams::add_to_menu(file, folder, faction))?;
+                self.edit_menu(archive, briefing::VOICE_LIST, &mut |file| briefing::add_voice(file, faction, side))?;
+            }
+        }
+        for (faction, own) in &changes.names {
+            self.edit_menu(archive, names::BOT_LIST, &mut |file| names::add_bots(file, faction, own))?;
+            self.edit_menu(archive, names::SQUAD_LIST, &mut |file| names::add_squads(file, faction))?;
+        }
         let inside = path.strip_prefix(archive.root.join("Data")).map_err(|e| Error::new(e.to_string()))?.with_extension("");
         let like = inside.to_string_lossy().replace('\\', "/");
         let table_name = rename.text(&like);
@@ -432,8 +448,11 @@ fn check_bundles(changes: &MapChanges, rename: &Rename, table: &Toc) -> Result<(
     let known: HashSet<String> = table.bundles.iter().map(|row| row.name.to_lowercase()).collect();
     let mut worlds: Vec<(&str, Vec<u8>)> = Vec::new();
     for (bundle, file, data) in &changes.added {
-        if matches!(file, New::Ebx(name) if name == bundle) && changes.bundles.contains(bundle) {
-            worlds.push((bundle, data.load()?.to_ascii_lowercase()));
+        // a soldier's bundle is named by its character instead
+        match file {
+            New::Ebx(name) if name == bundle && changes.bundles.contains(bundle) => worlds.push((bundle, data.load()?.to_ascii_lowercase())),
+            New::Ebx(name) if rename.owns(name) && !changes.bundles.contains(bundle) => worlds.push((name, data.load()?.to_ascii_lowercase())),
+            _ => {}
         }
     }
     let changed = changes.changed.iter().filter(|((kind, _), _)| kind.is_none());

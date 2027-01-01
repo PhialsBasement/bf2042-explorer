@@ -127,12 +127,32 @@ again. Everyone who plays the map needs the mod.
   `pin` on the world (128 by 96), a `small` and a `large` one (312 by 144 and
   1920 by 768), and one for `loading` (3440 by 1360). Without it the menu shows
   the stock map.
+- `factions` are the two sides, in the order of the bases, in place of the US
+  and RU. Each has an `id` in plain letters that stays the same, a `name`, a
+  `short` one such as `US`, and an `emblem`: a square SVG file with plain
+  colours. A `soldier` gives all of a side the same look: `bodies` are 1 to 5
+  `.glb` models, the finest first, `arms` what players see of themselves, and
+  `picture` the PNG for both. What it `carries` is a `model` on a `bone`. The
+  bones have the game's names, such as `LeftArm`. Either both sides have a
+  soldier or none. `names` is a JSON file with what its bots and squads are
+  called. The game builds a bot's name as `first middle. last`, so `first`,
+  `middle` and `last` are lists of texts, each with how likely it is. `rare` has
+  whole names that few bots get, and `squads` those of squads. They are added to
+  the game's own, which stay as they are. `briefing` is what its commander says
+  before the round: a list of up to four parts, which are heard in order. Each
+  has a `sound`, a WAV file of 16 bits with one channel at 48 kHz, and `text`,
+  its subtitles. The game's commanders are at about -22 LUFS.
 - `minimap` is a PNG of the whole world from above, 4096 by 4096, north up.
 - `sea` has the `level` of the water in metres, and may have a `dry` place for
   rooms below it: the lowest x and z, and the highest.
 - `sectors` are A to J, each with a `zone` (its corners as x and z) and 1 to 5
   `flags` (where one stands, and its `radius` in metres). A base may have a
   `zone` too. Zones need a terrain.
+- A base's `vehicles` are the places for its `planes`, `helicopters`, `heavy`,
+  `light` and `amphibious` ones, each with `at` and the way it is `facing` in
+  degrees clockwise from the north. Aircraft appear in flight, so theirs are in
+  the air. Without places all vehicles appear at the base itself. Making the map
+  checks that each has room.
 - `terrain` puts ground under everything, out of sight. The game needs it for
   the outlines of zones, and nothing may be below 0 then. It is written from
   nothing, with heights from the plan's own objects.
@@ -145,7 +165,8 @@ again. Everyone who plays the map needs the mod.
 Bots get meshes of everywhere that soldiers, vehicles, large vehicles and
 aircraft can go, worked out from all that is solid. Soldiers also get the walls
 they can vault and the ledges they can climb or drop from. Making the map lists the
-flags and bases that each of them cannot get to from the first base.
+flags, bases and places for vehicles that each of them cannot get to from the
+first base.
 
 The level is written from nothing. With it come only files that every stock
 map loads for a match, and the game's compiled shaders, animations and

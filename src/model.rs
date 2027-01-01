@@ -75,6 +75,16 @@ impl Model {
         self.influences.iter_mut().for_each(|row| *row = vec![(bone, 1.0)]);
     }
 
+    /// Add another model, whose bones are numbered the same way.
+    pub fn join(&mut self, other: &Model) {
+        let start = self.positions.len() as u32;
+        self.positions.extend(&other.positions);
+        self.normals.extend(&other.normals);
+        self.uvs.extend(&other.uvs);
+        self.influences.extend(other.influences.iter().cloned());
+        self.indices.extend(other.indices.iter().map(|i| i + start));
+    }
+
     /// Triangles in the order that lets neighbours share vertices, and
     /// vertices in the order they are first used. Packs far smaller.
     pub fn tidy(&mut self) {
