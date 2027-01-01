@@ -1,0 +1,18 @@
+{
+  "mod_name": "vicecity",
+  "name": "MP_Vicec",
+  "title": "Brainrot Wars: Vice City",
+  "mode": "ConquestSmall0",
+  "sun": { "direction": 40, "height": 48 },
+  "sky": "sky.hdr",
+  "menu": {
+    "place": "Vice City, Leonida",
+    "pin": "pin.png",
+    "small": "small.png",
+    "large": "large.png",
+    "loading": "loading.png"
+  },
+  "minimap": "minimap.png",
+  "terrain": true,
+  "sea": { "level": 257, "dry": [224, 872, 576, 1032] }
+}

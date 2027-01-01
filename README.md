@@ -42,11 +42,15 @@ so they show only by id (8 or more hex digits) or by picking the `chunk` kind.
 
 ## Mods
 
-Put each mod in a folder of its own in the game's `Overlays` folder, then run
+1. Put each mod in a folder of its own in the game's `Overlays` folder.
+2. Close the game and run `bf2042-overlays`, or from here
+   `cargo run --release --bin bf2042-overlays`.
+3. Start the game, with `BF2042_MODS=1` in its `bf2042.cfg`.
 
-    cargo run --release --bin bf2042-overlays
-
-and restart the game. This is two mods at once, new soldiers and a repainted map:
+Mods need the DLL and private server from
+[Preservation_2042](https://github.com/PhialsBasement/Preservation_2042). Keep
+them off EA's official servers. This is two mods at once, new soldiers and a
+repainted map:
 
 ![Tung Tung Tung Sahur fallen on the gravel of Exposure, among hot pink grass](docs/vice-city.jpg)
 
@@ -95,6 +99,11 @@ missing. Animations, physics, shaders, fonts and SVG images show as bytes.
 
 ## Making a map
 
+![A soldier in a wingsuit gliding over the bay of a city by the sea, on a map made from a plan](docs/own-map.jpg)
+
+*A whole city made from a plan, in the real game. [`examples/city`](examples/city)
+converts it from your own copy of the game it comes from.*
+
 A map is a plan in JSON: its name, mode, sun, a base for each team, and the
 objects that stand on it. [`maps/empty/map.json`](maps/empty/map.json) is one
 box in open air.
@@ -103,6 +112,11 @@ box in open air.
 cargo run --release --bin bf2042-map -- maps/empty/map.json
 cargo run --release --bin bf2042-overlays
 ```
+
+With the downloaded programs that is `bf2042-map maps/empty/map.json`, then
+`bf2042-overlays`. The map becomes a mod of its own in `Overlays`. The server
+from Preservation_2042 lists it in the menu from v0.3.0 on, once it is started
+again. Everyone who plays the map needs the mod.
 
 - `name` is `MP_` and five letters. `mode` is `ConquestSmall0` or `Conquest0`.
 - An object's `shape` is a `box` (width, height and depth in metres) or a
@@ -129,8 +143,8 @@ cargo run --release --bin bf2042-overlays
   HDR as `maps/empty/sky.hdr`.
 
 Bots get meshes of everywhere that soldiers, vehicles, large vehicles and
-aircraft can go, worked out from all that is solid. Soldiers also get the walls they can
-vault and the ledges they can climb or drop from. Making the map lists the
+aircraft can go, worked out from all that is solid. Soldiers also get the walls
+they can vault and the ledges they can climb or drop from. Making the map lists the
 flags and bases that each of them cannot get to from the first base.
 
 The level is written from nothing. With it come only files that every stock
