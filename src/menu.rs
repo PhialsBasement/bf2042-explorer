@@ -10,6 +10,7 @@ use crate::bytes;
 use crate::ebx_new::{Link, List, Row};
 use crate::ebx_write::Draft;
 use crate::map::Rename;
+use crate::scenery::texture_ids;
 use crate::{Error, Result};
 
 const RECORD: &str = "UILevelDescription";
@@ -28,10 +29,55 @@ const RECORDS_AT: usize = 40;
 const NUMBER_AT: usize = 24;
 const NAME_AT: usize = 32;
 const TITLE_AT: usize = 80;
+const PLACE_AT: usize = 88;
+/// Where a record has its pictures.
+const SMALL_AT: usize = 48;
+const PIN_AT: usize = 56;
+const LARGE_AT: usize = 64;
+/// Where a loading screen has the id of its widget.
+const WIDGET_AT: usize = 40;
+/// Where a level's description has a picture and a drawing of where it is.
+const DESCRIPTION: &str = "UILevelDescriptionComponent";
+const LEVEL_PIN_AT: usize = 176;
+const LEVEL_DRAWING_AT: usize = 136;
 /// Where a text has the hash of its id.
 const HASH_AT: usize = 24;
 /// Where the file beside a level has its title.
 const LEVEL_TITLE_AT: usize = 48;
+const LEVEL_PLACE_AT: usize = 32;
+
+/// The bundles that hold the menu's records, those of the levels, and the stock
+/// map's loading screen.
+pub const MENU_BUNDLE: &str = "common/ui/static/uistaticbundle";
+pub const LEVELS_BUNDLE: &str = "common/gamesetup/gameconfigurations/kingstongameconfiguration";
+pub const LOADING_BUNDLE: &str = "season01/game/levels/mp_ridge/ui/loadingscreen/loadingscreen_mp_ridge_bundle";
+/// What a map's own pictures are called in their folder.
+pub const SMALL: &str = "small";
+pub const LARGE: &str = "large";
+pub const PIN: &str = "pin";
+pub const SCREEN_PICTURE: &str = "loading";
+
+/// The ids of a map's own pictures, and of its loading screen.
+pub struct Art {
+    small: (Guid, Guid),
+    large: (Guid, Guid),
+    pin: (Guid, Guid),
+    pub screen: (Guid, Guid),
+    pub screen_path: String,
+}
+
+impl Art {
+    pub fn in_folder(folder: &str) -> Art {
+        let ids = |name: &str| texture_ids(&format!("{folder}/{name}"));
+        let screen = ids("loading_screen");
+        Art { small: ids(SMALL), large: ids(LARGE), pin: ids(PIN), screen, screen_path: format!("{folder}/loading_screen") }
+    }
+}
+
+/// The id under which the backend sends where a map is.
+fn place_id(map: &str) -> String {
+    format!("ID_ARRIVAL_PLACE_{}", map.to_ascii_uppercase())
+}
 
 /// The id under which the backend sends a map's title.
 fn title_id(map: &str) -> String {
@@ -56,20 +102,32 @@ fn guid(map: &str, part: &str) -> Guid {
 
 /// Add a record for `map` to a file that has one for `like`. False when the
 /// file has none, as the maps of a season have a file of their own.
-pub fn add_record(file: &mut Draft, like: &str, map: &str) -> Result<bool> {
-    let Some(stock) = record_of(file, like)? else { return Ok(false) };
-    let title = file.target(file.at(stock)? + TITLE_AT);
-    let title = (0..file.len()).find(|&object| file.at(object).ok() == title);
-    let title = title.ok_or_else(|| Error::new(format!("{like} has no title in the menu")))?;
-
-    let title = file.copy(title, guid(map, "title"))?;
-    file.put(file.at(title)? + HASH_AT, &text_hash(&title_id(map)).to_le_bytes())?;
-    // the copy may have moved the stock record
-    let stock = record_of(file, like)?.ok_or_else(|| Error::new(format!("{like} has lost its record")))?;
+///
+/// `art` is for a map with pictures and a place of its own.
+pub fn add_record(file: &mut Draft, like: &str, map: &str, art: Option<&Art>) -> Result<bool> {
+    let lost = || Error::new(format!("{like} has lost its record"));
+    if record_of(file, like)?.is_none() {
+        return Ok(false);
+    }
+    let title = [(TITLE_AT, "title", title_id(map))].into_iter();
+    let texts: Vec<_> = title.chain(art.map(|_| (PLACE_AT, "place", place_id(map)))).collect();
+    for (at, part, id) in &texts {
+        // each copy may move the stock record
+        let text = file.target(file.at(record_of(file, like)?.ok_or_else(lost)?)? + at);
+        let text = (0..file.len()).find(|&object| file.at(object).ok() == text);
+        let text = text.ok_or_else(|| Error::new(format!("{like} has no {part} in the menu")))?;
+        let text = file.copy(text, guid(map, part))?;
+        file.put(file.at(text)? + HASH_AT, &text_hash(id).to_le_bytes())?;
+    }
+    let stock = record_of(file, like)?.ok_or_else(lost)?;
     let record = file.copy(stock, guid(map, "record"))?;
-    let title = file.number_of(&guid(map, "title")).ok_or_else(|| Error::new("a new title was lost"))?;
-    let title_at = file.at(record)? + TITLE_AT;
-    file.point(title_at, file.at(title)?)?;
+    for (at, part, _) in &texts {
+        let text = file.number_of(&guid(map, part)).ok_or_else(|| Error::new(format!("a new {part} was lost")))?;
+        file.point(file.at(record)? + at, file.at(text)?)?;
+    }
+    for (at, (picture, asset)) in art.iter().flat_map(|art| [(SMALL_AT, art.small), (PIN_AT, art.pin), (LARGE_AT, art.large)]) {
+        file.import(file.at(record)? + at, picture, asset)?;
+    }
     let name = Row { data: vec![0; POINTER_SIZE], links: vec![(0, Link::Text(map.to_owned()))] };
     file.put_row(file.at(record)? + NAME_AT, &name)?;
 
@@ -86,13 +144,27 @@ pub fn add_record(file: &mut Draft, like: &str, map: &str) -> Result<bool> {
 }
 
 /// Give the file beside a new level the title of its own.
-pub fn set_level_title(file: &mut Draft, map: &str) -> Result<()> {
-    let title = file.target(file.at(0)? + LEVEL_TITLE_AT).ok_or_else(|| Error::new("the level has no title"))?;
-    file.put(title + HASH_AT, &text_hash(&title_id(map)).to_le_bytes())
+pub fn set_level_title(file: &mut Draft, map: &str, has_place: bool) -> Result<()> {
+    let title = [(LEVEL_TITLE_AT, title_id(map))].into_iter();
+    for (at, id) in title.chain(has_place.then(|| (LEVEL_PLACE_AT, place_id(map)))) {
+        let text = file.target(file.at(0)? + at).ok_or_else(|| Error::new("the level has no title"))?;
+        file.put(text + HASH_AT, &text_hash(&id).to_le_bytes())?;
+    }
+    Ok(())
 }
 
-/// Show a new map the loading screen of its stock map.
-pub fn add_loading_screen(file: &mut Draft, rename: &Rename) -> Result<()> {
+/// Show in a new level's description where it is. The drawing of it is of the
+/// stock map's place, and some of the game's levels have none.
+pub fn set_level_pin(file: &mut Draft, art: &Art) -> Result<()> {
+    let about = (0..file.len()).find(|&object| file.kind(object).is_some_and(|kind| kind.name == DESCRIPTION));
+    let at = file.at(about.ok_or_else(|| Error::new("the level says nothing about the menu"))?)?;
+    file.import(at + LEVEL_PIN_AT, art.pin.0, art.pin.1)?;
+    file.unlink(at + LEVEL_DRAWING_AT)
+}
+
+/// Give a new map a loading screen like its stock map's, with its own picture if
+/// it has one.
+pub fn add_loading_screen(file: &mut Draft, rename: &Rename, map: &str, art: Option<&Art>) -> Result<()> {
     let field = file.at(0)? + SCREENS_AT;
     let (rows, count) = file.list(field)?;
     for row in 0..count {
@@ -104,7 +176,14 @@ pub fn add_loading_screen(file: &mut Draft, rename: &Rename) -> Result<()> {
         }
         let data = file.read(at, SCREEN_ROW_SIZE)?.to_vec();
         let screen = file.target(at + SCREEN_AT).and_then(|to| (0..file.len()).find(|&object| file.at(object).ok() == Some(to)));
-        let screen = screen.ok_or_else(|| Error::new(format!("{level} has no loading screen")))?;
+        let mut screen = screen.ok_or_else(|| Error::new(format!("{level} has no loading screen")))?;
+        if let Some(art) = art {
+            screen = file.copy(screen, guid(map, "screen"))?;
+            let widget = file.at(screen)? + WIDGET_AT;
+            file.put(widget, &art.screen.1)?;
+        }
+        // the copy may have moved the list
+        let field = file.at(0)? + SCREENS_AT;
         let new = file.grow(field, 1, SCREEN_ROW_SIZE)?;
         return file.put_row(new, &Row { data, links: vec![(0, Link::Empty), (LEVEL_AT, Link::Text(new_level)), (SCREEN_AT, Link::Object(screen))] });
     }

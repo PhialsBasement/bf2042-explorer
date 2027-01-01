@@ -15,7 +15,7 @@ use crate::bundle_list::{Placed, Resource, Wanted};
 use crate::ebx_write::Draft;
 use crate::layout::Layout;
 use crate::map::{self, Changed, Copied, Rename};
-use crate::menu;
+use crate::menu::{self, Art};
 use crate::table;
 use crate::{bytes, kinds, Error, Result};
 
@@ -78,6 +78,8 @@ pub struct MapChanges {
     pub loose: Vec<(Guid, Data)>,
     /// All that the map has. Without this it has all that its stock map has.
     pub only: Option<Wanted>,
+    /// The folder of its own pictures for the menu, in the game.
+    pub art: Option<String>,
 }
 
 /// A map's table, still to be written.
@@ -98,8 +100,6 @@ const LEVEL_LIST: &str = "worldlistreport";
 /// Where that file keeps its list.
 const LEVELS_AT: usize = 32;
 const DESCRIPTION: &str = "/description";
-/// Holds every level's description, which the game reads as it starts.
-const DESCRIPTIONS: &str = "common/gamesetup/gameconfigurations/kingstongameconfiguration";
 
 /// The tables with the menu's files.
 const MENU_TABLES: [&str; 2] = ["ui.toc", "globals.toc"];
@@ -169,12 +169,17 @@ impl Overlay {
             }
             bundles.push(self.place_bundle(copied)?);
         }
+        for bundle in [menu::MENU_BUNDLE, menu::LEVELS_BUNDLE, menu::LOADING_BUNDLE] {
+            let Some(files) = added.remove(&format!("{PLATFORM}{bundle}")) else { continue };
+            self.additions.entry(bundle.to_owned()).or_default().extend(files);
+        }
         if let Some(bundle) = added.keys().next() {
             return Err(Error::new(format!("{like} has no bundle {bundle}, and it is not a new one")));
         }
-        self.describe(archive, &rename, name)?;
-        self.list_in_menu(archive, like, name)?;
-        self.edit_menu(archive, LOADING_SCREENS, &mut |file| menu::add_loading_screen(file, &rename).map(|_| true))?;
+        let art = changes.art.as_deref().map(Art::in_folder);
+        self.describe(archive, &rename, name, art.as_ref())?;
+        self.edit_menu(archive, MENU_RECORDS, &mut |file| menu::add_record(file, like, name, art.as_ref()))?;
+        self.edit_menu(archive, LOADING_SCREENS, &mut |file| menu::add_loading_screen(file, &rename, name, art.as_ref()).map(|_| true))?;
         let inside = path.strip_prefix(archive.root.join("Data")).map_err(|e| Error::new(e.to_string()))?.with_extension("");
         let like = inside.to_string_lossy().replace('\\', "/");
         let table_name = rename.text(&like);
@@ -213,8 +218,8 @@ impl Overlay {
     }
 
     /// Give a new map descriptions like its stock map's.
-    fn describe(&mut self, archive: &Archive, rename: &Rename, map: &str) -> Result<()> {
-        let wanted = format!("{PLATFORM}{DESCRIPTIONS}");
+    fn describe(&mut self, archive: &Archive, rename: &Rename, map: &str, art: Option<&Art>) -> Result<()> {
+        let wanted = format!("{PLATFORM}{}", menu::LEVELS_BUNDLE);
         for path in archive.tables() {
             let table = Toc::open(&path)?;
             let Some(row) = table.bundles.iter().find(|b| b.name.eq_ignore_ascii_case(&wanted)) else { continue };
@@ -227,13 +232,18 @@ impl Overlay {
             for (name, mut data) in map::copy_files(files, rename)? {
                 if name.ends_with(LEVEL_TITLE) {
                     let mut file = Draft::parse(&data)?;
-                    menu::set_level_title(&mut file, map)?;
+                    menu::set_level_title(&mut file, map, art.is_some())?;
                     data = file.to_bytes();
                 }
                 if name.ends_with(DESCRIPTION) {
-                    self.levels.push(Draft::parse(&data)?.guid());
+                    let mut file = Draft::parse(&data)?;
+                    self.levels.push(file.guid());
+                    if let Some(art) = art {
+                        menu::set_level_pin(&mut file, art)?;
+                        data = file.to_bytes();
+                    }
                 }
-                self.add_file(DESCRIPTIONS, New::Ebx(name), &data)?;
+                self.add_file(menu::LEVELS_BUNDLE, New::Ebx(name), &data)?;
             }
             let list = items.iter().find(|i| i.resource.is_none() && i.name == LEVEL_LIST);
             let list = list.ok_or_else(|| Error::new("the game has no list of levels"))?;
@@ -241,11 +251,6 @@ impl Overlay {
             return self.file(None, LEVEL_LIST, &list);
         }
         Err(Error::new("the game has no descriptions of levels"))
-    }
-
-    /// Give a new map a record like its stock map's.
-    fn list_in_menu(&mut self, archive: &Archive, like: &str, map: &str) -> Result<()> {
-        self.edit_menu(archive, MENU_RECORDS, &mut |file| menu::add_record(file, like, map))
     }
 
     /// Change the menu's files with `part` in their names. `change` says

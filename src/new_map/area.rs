@@ -8,6 +8,7 @@ use glam::{Mat3, Vec3};
 use rayon::prelude::*;
 
 use super::blocks::{self, Block};
+use super::depths::Face;
 use super::far::{self, Cost, Mean};
 use super::plan::{Area, Plan, Shape, Stand, Thing};
 use super::{id_of, inside, FOLDER, LIKE, POINTER_SIZE};
@@ -303,6 +304,23 @@ impl Maker<'_> {
         }
         Ok(out)
     }
+}
+
+/// All that stops somebody in the areas of a plan.
+pub fn solid_faces(plan: &Plan, folder: &Path) -> Result<Vec<Face>> {
+    let of_things = plan.areas.iter().flat_map(|area| &area.objects).filter_map(|thing| {
+        Some((thing.solid.as_ref()?, thing.places.iter().map(place).collect::<Vec<_>>()))
+    });
+    let of_ground = plan.areas.iter().flat_map(|area| &area.ground).map(|ground| {
+        (&ground.solid, vec![Place { turn: Mat3::IDENTITY, at: Vec3::from(ground.at) }])
+    });
+    let all: Vec<_> = of_things.chain(of_ground).collect();
+    let faces = all.par_iter().map(|(name, places)| {
+        let shell = Shell::load(&inside(folder, name)?)?;
+        let faces = shell.triangles.iter().map(|corners| corners.map(|corner| shell.points[corner as usize]));
+        Ok(places.iter().flat_map(|place| faces.clone().map(|face| face.map(|point| place.turn * point + place.at))).collect::<Vec<_>>())
+    }).collect::<Result<Vec<_>>>()?;
+    Ok(faces.concat())
 }
 
 /// Save how far away blocks are drawn in which detail. The game measures to the

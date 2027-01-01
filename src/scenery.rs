@@ -308,13 +308,18 @@ fn texture(files: &mut Vec<File>, path: &str, image: &RgbaImage, is_colour: bool
     texture_files(files, path, TEXTURE_GROUP, |chunk| Texture::new(image, is_colour, chunk))
 }
 
+/// The ids of a new texture: of its file, and of the asset in it.
+pub(crate) fn texture_ids(path: &str) -> (Guid, Guid) {
+    (id_of(path), id_of(&format!("{path}/asset")))
+}
+
 /// Add the files of a new texture. `group` is the game's name for how it is
 /// treated. Returns the ids to refer to it by.
 pub(crate) fn texture_files(files: &mut Vec<File>, path: &str, group: &str, make: impl FnOnce(Guid) -> Result<(Texture, Vec<u8>)>) -> Result<(Guid, Guid)> {
     let chunk = id_of(&format!("{path}/pixels"));
     let (texture, data) = make(chunk)?;
     let resource = Resource { kind: TEXTURE_KIND, id: resource_id(path), meta: TEXTURE_META };
-    let asset = (id_of(path), id_of(&format!("{path}/asset")));
+    let asset = texture_ids(path);
     files.push(File::Ebx(path.to_owned(), material::texture_asset(path, asset.0, asset.1, resource.id)?));
     files.push(File::Resource(path.to_owned(), resource, texture.header(path, group)));
     files.push(File::Chunk(path.to_owned(), chunk, data));

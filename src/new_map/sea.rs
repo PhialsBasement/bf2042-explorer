@@ -1,6 +1,6 @@
 //! The sea of a map: flat surfaces from edge to edge of the world, with the
 //! stock map's ocean shader and its waves.
-use super::level::{Linked, LINKS_AT, LINK_SIZE, LINK_KIND_AT};
+use super::level::{linked_to, Linked};
 use super::plan;
 use super::{id_of, is_a, Files, FOLDER, POINTER_SIZE};
 use crate::ebx_write::Draft;
@@ -31,7 +31,11 @@ pub struct Sea {
 pub fn make(files: &Files, sea: &plan::Sea) -> Result<Sea> {
     let stock = files.open(&format!("{FOLDER}/water_large"))?;
     let surface = (0..stock.len()).find(|&object| is_a(&stock, object, SURFACE)).ok_or_else(|| Error::new("the stock map has no water"))?;
-    let waves = waves_of(files, &stock, surface)?;
+    let all_waves = files.open(&format!("{FOLDER}/{WAVES}"))?;
+    let waves = linked_to(files, "content_large", (&stock, surface), &all_waves)?;
+    if waves.is_empty() {
+        return Err(Error::new("the stock map's water has no waves"));
+    }
     let mut out = Sea::default();
     for &(object, _) in &waves {
         out.objects.push((files.open(&format!("{FOLDER}/{WAVES}"))?, object));
@@ -48,29 +52,6 @@ pub fn make(files: &Files, sea: &plan::Sea) -> Result<Sea> {
     Ok(out)
 }
 
-/// The stock map's waves of a surface, each with the kind of its link.
-fn waves_of(files: &Files, stock: &Draft, surface: usize) -> Result<Vec<(usize, [u8; POINTER_SIZE])>> {
-    let world = files.open(&format!("{FOLDER}/content_large"))?;
-    let waves = files.open(&format!("{FOLDER}/{WAVES}"))?;
-    let surface = stock.object_guid(surface).map(|id| (stock.guid(), id));
-    let (start, count) = world.list(world.at(0)? + LINKS_AT)?;
-    let mut out = Vec::new();
-    for at in (0..count).map(|row| start + LINK_SIZE * row) {
-        if surface.is_none() || world.imported(at) != surface {
-            continue;
-        }
-        let Some((file, id)) = world.imported(at + POINTER_SIZE) else { continue };
-        if file != waves.guid() {
-            continue;
-        }
-        let object = (0..waves.len()).find(|&object| waves.object_guid(object) == Some(id)).ok_or_else(|| Error::new("the water's waves are missing"))?;
-        out.push((object, crate::bytes::array(world.read(at + LINK_KIND_AT, POINTER_SIZE)?, 0)?));
-    }
-    if out.is_empty() {
-        return Err(Error::new("the stock map's water has no waves"));
-    }
-    Ok(out)
-}
 
 /// The sea around the dry place, as the lowest x and z of each part and the highest.
 fn parts(dry: Option<[f32; 4]>) -> Vec<[f32; 4]> {

@@ -56,6 +56,9 @@ const LOOSE: &str = "loose/";
 const INFO: &str = "info";
 const MAPS: &str = "maps/";
 const MAP: &str = "map";
+/// Of a map's file: its stock map, its title, its modes, its place, and the
+/// folder of its pictures for the menu.
+const ART_LINE: usize = 4;
 const ONLY: &str = "only.files";
 const BUNDLE: &str = "bundle";
 /// An info file holds an id of this many bytes, then the meta.
@@ -225,8 +228,12 @@ fn fill(store: &Store, stacked: Stacked, live: &Path, draft: &Path, mods: &[Stri
             Target::File(resource, path) => overlay.file(resource, &path, &data.load()?)?,
             Target::New(bundle, file, info) => overlay.add_file(&bundle, new_file(*file, &info)?, &data.load()?)?,
             Target::Map(name) => {
-                let like = String::from_utf8_lossy(&data.load()?).lines().next().unwrap_or_default().trim().to_owned();
-                overlay.map(&store.archive, &like, &name, changes.remove(&name.to_lowercase()).unwrap_or_default())?;
+                let text = String::from_utf8_lossy(&data.load()?).into_owned();
+                // the lines between are for the server
+                let line = |number: usize| text.lines().nth(number).map(str::trim).filter(|line| !line.is_empty());
+                let mut changes = changes.remove(&name.to_lowercase()).unwrap_or_default();
+                changes.art = line(ART_LINE).map(str::to_owned);
+                overlay.map(&store.archive, line(0).unwrap_or_default(), &name, changes)?;
             }
             Target::Bundle(_) | Target::Loose(_) => return Err(Error::new("only a new map can have bundles and loose chunks of its own")),
             Target::InMap(..) | Target::Only => {}

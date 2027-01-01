@@ -171,6 +171,19 @@ impl Texture {
         Ok((texture, data))
     }
 
+    /// A new texture for the interface, which shows it as large as it is and has
+    /// no smaller versions.
+    pub fn of_interface(image: &RgbaImage, chunk: Guid) -> Result<(Texture, Vec<u8>)> {
+        const BLOCK_SIDE: u32 = 4;
+        let (width, height) = image.dimensions();
+        if width == 0 || height == 0 || width % BLOCK_SIDE + height % BLOCK_SIDE != 0 || width.max(height) as usize > SIDE_LIMIT {
+            return Err(Error::new(format!("a picture of the interface cannot be {width} by {height}")));
+        }
+        let format = *FORMATS.iter().find(|f| f.0 == 67).ok_or_else(|| Error::new("no such format"))?;
+        let data = bc7::encode(image);
+        Ok((Texture { kind: 0, format, width: width as usize, height: height as usize, slices: 1, mips: vec![data.len()], chunk }, data))
+    }
+
     /// The description of a new texture for this picture, without its pixels.
     pub fn like(image: &RgbaImage, is_colour: bool, chunk: Guid) -> Result<Texture> {
         let number = if is_colour { 67 } else { 66 };

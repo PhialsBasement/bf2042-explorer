@@ -109,8 +109,19 @@ cargo run --release --bin bf2042-overlays
   `model`, a `.glb` file beside the plan that `height` can scale. `picture` is
   a PNG for its surface.
 - `places` says where it stands, and `turn` how many degrees it is turned.
+- `menu` has the `place` of the map in words and its pictures as PNG files: a
+  `pin` on the world (128 by 96), a `small` and a `large` one (312 by 144 and
+  1920 by 768), and one for `loading` (3440 by 1360). Without it the menu shows
+  the stock map.
+- `minimap` is a PNG of the whole world from above, 4096 by 4096, north up.
 - `sea` has the `level` of the water in metres, and may have a `dry` place for
   rooms below it: the lowest x and z, and the highest.
+- `sectors` are A to J, each with a `zone` (its corners as x and z) and 1 to 5
+  `flags` (where one stands, and its `radius` in metres). A base may have a
+  `zone` too. Zones need a terrain.
+- `terrain` puts ground under everything, out of sight. The game needs it for
+  the outlines of zones, and nothing may be below 0 then. It is written from
+  nothing, with heights from the plan's own objects.
 - `sky` is a `.hdr` scan of a whole sky beside the plan, 8192 by 4096 at most,
   and `sun` should be as high as the sun in it. The one of `maps/empty` is
   [Kloofendal 48d Partly Cloudy](https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky)
@@ -119,8 +130,7 @@ cargo run --release --bin bf2042-overlays
 
 The level is written from nothing. With it come only files that every stock
 map loads for a match, and the game's compiled shaders, animations and
-materials, which cannot be made anew. There is no ground and there are no
-flags yet, and the menu shows a stock map's picture.
+materials, which cannot be made anew.
 
 `cargo run --release --example check_writer` takes every data file of the game
 apart, writes it again, and checks that it says the same.

@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use glam::Vec3;
 
 use super::plan::{Base, Plan};
-use super::sea;
+use super::front::{self, Front, Outline};
+use super::looks::Minimap;
+use super::{sea, terrain};
 use super::{id_of, is_a, ordered_ids, Files, FOLDER, LIKE, POINTER_SIZE};
 use crate::archive::Guid;
 use crate::assemble::{list_at, Assembly, Pick};
@@ -52,15 +54,23 @@ const WORLD: &str = "SubWorldReferenceObjectData";
 /// its file may have.
 const NUMBER_AT: usize = 24;
 const AREA_NUMBERS: u32 = 0x0150_0000;
+const FRONT_NUMBERS: u32 = 0x0160_0000;
+/// The part of an object's number that says what sort it is.
+const SORT: u32 = 0xfe00_0000;
+/// Where a shape has its corners, and how tall it is.
+const CORNERS_AT: usize = 32;
+const TALL_AT: usize = 56;
 /// The stock map's folder as its worlds are named. A new map's takes its place.
 const WORLDS: &str = "Season01/Game/Levels/MP_Ridge";
 /// Where a file lists its wires, and the size of one.
-const WIRES: [(usize, usize); 3] = [(40, 32), (LINKS_AT, LINK_SIZE), (64, 32)];
+const WIRES_AT: usize = 40;
+const WIRE_SIZE: usize = 32;
+const WIRES: [(usize, usize); 3] = [(WIRES_AT, WIRE_SIZE), (LINKS_AT, LINK_SIZE), (64, 32)];
 const NAME_AT: usize = 24;
 const INTERFACE_AT: usize = 32;
-pub(super) const LINKS_AT: usize = 48;
-pub(super) const LINK_SIZE: usize = 24;
-pub(super) const LINK_KIND_AT: usize = 2 * POINTER_SIZE;
+const LINKS_AT: usize = 48;
+const LINK_SIZE: usize = 24;
+const LINK_KIND_AT: usize = 2 * POINTER_SIZE;
 const OBJECTS_AT: usize = 72;
 const FOR_ALL_AT: usize = 120;
 /// From a base to each of its spawn points.
@@ -106,6 +116,8 @@ pub struct Worlds {
     pub moved: HashMap<(Guid, Guid), (Guid, Guid)>,
     /// The ids of the objects in the level that place its areas.
     pub areas: Vec<(Guid, Guid)>,
+    /// The same of the sectors and flags in the world of the rules.
+    pub front: Vec<(Guid, Guid)>,
 }
 
 impl Worlds {
@@ -140,6 +152,24 @@ pub(super) struct Linked {
     pub kind: [u8; POINTER_SIZE],
 }
 
+/// The objects of `others` that a world of the stock map links one to, each
+/// with the kind of its link. Many objects do nothing without theirs.
+pub(super) fn linked_to(files: &Files, world: &str, (file, object): (&Draft, usize), others: &Draft) -> Result<Vec<(usize, [u8; POINTER_SIZE])>> {
+    let world = files.open(&format!("{FOLDER}/{world}"))?;
+    let id = file.object_guid(object).ok_or_else(|| Error::new("an object of the stock map has no id"))?;
+    let (start, count) = world.list(world.at(0)? + LINKS_AT)?;
+    let mut out = Vec::new();
+    for at in (0..count).map(|row| start + LINK_SIZE * row) {
+        if world.imported(at) != Some((file.guid(), id)) {
+            continue;
+        }
+        let Some((_, to)) = world.imported(at + POINTER_SIZE).filter(|(to, _)| *to == others.guid()) else { continue };
+        let object = (0..others.len()).find(|&object| others.object_guid(object) == Some(to)).ok_or_else(|| Error::new("the stock map links to nothing"))?;
+        out.push((object, crate::bytes::array(world.read(at + LINK_KIND_AT, POINTER_SIZE)?, 0)?));
+    }
+    Ok(out)
+}
+
 /// A world that is being made, like `main` of the stock map.
 struct Draw<'a> {
     name: String,
@@ -148,6 +178,8 @@ struct Draw<'a> {
     /// Between objects that are placed.
     links: Vec<Linked>,
     for_all: Vec<(&'a Draft, usize)>,
+    /// The sectors and flags, in the world of the rules.
+    front: Option<&'a Front>,
     /// A spawn point to make new ones like.
     spawn: Option<(&'a Draft, usize)>,
     bases: &'a [Base],
@@ -157,7 +189,7 @@ struct Draw<'a> {
 
 /// `scenery` is a level file that has only the scenery of the new one, and
 /// `reach` is what the map's things take up.
-pub fn write(files: &Files, plan: &Plan, reach: Bounds, scenery: &Draft, sky: (Guid, Guid)) -> Result<Worlds> {
+pub fn write(files: &Files, plan: &Plan, reach: Bounds, scenery: &Draft, sky: (Guid, Guid), terrain: Option<&Draft>, minimap: Option<&Minimap>, front: Option<&Front>) -> Result<Worlds> {
     let mode = plan.mode.file();
     let mut out = Worlds::default();
 
@@ -174,20 +206,31 @@ pub fn write(files: &Files, plan: &Plan, reach: Bounds, scenery: &Draft, sky: (G
     }
     let sea = plan.sea.as_ref().map_or(Ok(sea::Sea::default()), |sea| sea::make(files, sea))?;
     let first = placed.len();
-    let links = sea.links.iter().map(|link| Linked { from: first + link.from, to: first + link.to, kind: link.kind }).collect();
+    let mut links: Vec<Linked> = sea.links.iter().map(|link| Linked { from: first + link.from, to: first + link.to, kind: link.kind }).collect();
     placed.extend(sea.objects.iter().map(|(file, object)| (file, *object)));
+    placed.extend(terrain.map(|file| (file, 0)));
+    if let Some(minimap) = minimap {
+        let from = placed.len();
+        placed.push((&minimap.object.0, minimap.object.1));
+        for &(object, kind) in &minimap.boxes.1 {
+            links.push(Linked { from, to: placed.len(), kind });
+            placed.push((&minimap.boxes.0, object));
+        }
+    }
+    let mut replaced = vec![(old_sky, Some(sky))];
+    replaced.extend(minimap.map(|minimap| (minimap.replaced.0, Some(minimap.replaced.1))));
     let light = light_grid(files)?;
     placed.push((&light, find(&light, LIGHT_GRID)?));
     let for_all = (0..scenery.len()).filter(|&object| FOR_ALL.iter().any(|kind| is_a(scenery, object, kind))).map(|object| (scenery, object)).collect();
-    let level = Draw { name: LIKE.to_owned(), main: scenery, placed, links, for_all, spawn: None, bases: &[], reach };
-    level.write(files, plan, &[(old_sky, Some(sky))], &mut out)?;
+    let level = Draw { name: LIKE.to_owned(), main: scenery, placed, links, for_all, front: None, spawn: None, bases: &[], reach };
+    level.write(files, plan, &replaced, &mut out)?;
     out.place_areas(plan)?;
 
     let gameplay = files.open(&format!("{FOLDER}/{GAMEPLAY}"))?;
     let logic = files.open(&format!("{FOLDER}/gameplay_global_schematic"))?;
     let mut placed = vec![(&gameplay, world(&gameplay, mode)?)];
     placed.extend((1..logic.len()).map(|object| (&logic, object)));
-    Draw { name: GAMEPLAY.to_owned(), main: &gameplay, placed, links: Vec::new(), for_all: Vec::new(), spawn: None, bases: &[], reach }.write(files, plan, &[], &mut out)?;
+    Draw { name: GAMEPLAY.to_owned(), main: &gameplay, placed, links: Vec::new(), for_all: Vec::new(), front: None, spawn: None, bases: &[], reach }.write(files, plan, &[], &mut out)?;
 
     let rules = files.open(&format!("{FOLDER}/{mode}"))?;
     let layers = layers(files, &rules)?;
@@ -204,7 +247,7 @@ pub fn write(files: &Files, plan: &Plan, reach: Bounds, scenery: &Draft, sky: (G
     if spawn.is_none() {
         return Err(Error::new("the rules have no spawn points"));
     }
-    Draw { name: mode.to_owned(), main: &rules, placed, links: Vec::new(), for_all: Vec::new(), spawn, bases: &plan.bases, reach }.write(files, plan, &[], &mut out)?;
+    Draw { name: mode.to_owned(), main: &rules, placed, links: Vec::new(), for_all: Vec::new(), front, spawn, bases: &plan.bases, reach }.write(files, plan, &[], &mut out)?;
     Ok(out)
 }
 
@@ -238,8 +281,11 @@ impl Draw<'_> {
         let taken = all.len();
         let first_spawn = 1 + taken;
         let spawns: usize = self.bases.iter().map(|base| base.spawns).sum();
-        let sources = all.into_iter().chain(self.spawn.into_iter().cycle().take(spawns));
-        let ids = ordered_ids((0..taken + spawns).map(|i| format!("{}/{}/object {i}", plan.name, self.name)));
+        let front = self.front.zip(self.spawn).map_or(Vec::new(), |(front, spawn)| front.sources(spawn));
+        let first_front = first_spawn + spawns;
+        let count = taken + spawns + front.len();
+        let sources = all.into_iter().chain(self.spawn.into_iter().cycle().take(spawns)).chain(front);
+        let ids = ordered_ids((0..count).map(|i| format!("{}/{}/object {i}", plan.name, self.name)));
         let picks: Vec<Pick> = sources.zip(ids).map(|((from, object), id)| Pick { from, object, guid: Some(id) }).collect();
 
         let mut file = NewFile::new(main.guid());
@@ -257,6 +303,16 @@ impl Draw<'_> {
         }
 
         let mut links = self.spawn_points(&mut file, &bases, first_spawn);
+        let mut wires = Vec::new();
+        let mut listed = Vec::new();
+        if let Some(front) = self.front {
+            let rules = self.placed.iter().position(|(file, object)| files.placed(file, *object) == Some(RULES)).ok_or_else(|| Error::new("the sectors have no rules"))? + 1;
+            let settings = settings_of(main, interface, &front.stock_flag)?;
+            let mut line = Line { front, file: &mut file, next: first_front, links: &mut links, wires: &mut wires, listed: &mut listed };
+            line.place(&bases, rules, self.placed.len() + self.for_all.len() + 1, &settings)?;
+            let id = |number: &usize| picks[number - 1].guid.map(|id| (main.guid(), id));
+            out.front.extend(listed.iter().filter_map(id));
+        }
         // the world itself is the first object of its file
         links.extend(self.links.iter().map(|link| linked_row(link.from + 1, link.to + 1, &link.kind)));
         let at = main.at(0)?;
@@ -268,6 +324,9 @@ impl Draw<'_> {
             if field == LINKS_AT {
                 rows.extend(links.iter().cloned());
             }
+            if field == WIRES_AT {
+                rows.append(&mut wires);
+            }
             file.link(0, field, Link::Rows(described(main, at + field)?, rows));
             written.push(field);
         }
@@ -275,10 +334,11 @@ impl Draw<'_> {
         // points, which are only linked
         let mut objects = Vec::new();
         for (i, &(from, object)) in self.placed.iter().enumerate() {
-            if is_listed(from, object)? {
+            if is_listed(from, object)? || is_a(from, object, terrain::ENTITY) {
                 objects.push(reference(i + 1));
             }
         }
+        objects.extend(listed.iter().map(|&number| reference(number)));
         file.link(0, OBJECTS_AT, Link::Rows(described(main, at + OBJECTS_AT)?, objects));
         if !self.for_all.is_empty() {
             let for_all = (1..=self.for_all.len()).map(|i| reference(self.placed.len() + i)).collect();
@@ -331,8 +391,7 @@ impl Draw<'_> {
             file.put(number, TRANSFORM_AT, bytemuck::bytes_of(&transform(Vec3::from(base.at))));
             for at in spawn_places(base) {
                 let spawn = first + links.len();
-                file.put(spawn, TRANSFORM_AT, bytemuck::bytes_of(&transform(at)));
-                file.put(spawn, SPAWN_NUMBER_AT, &NO_NUMBER.to_le_bytes());
+                put_spawn(file, spawn, at);
                 links.push(linked_row(number, spawn, &HAS_SPAWN));
             }
         }
@@ -390,7 +449,7 @@ fn linked<'a>(rules: &Draft, layers: &'a [Draft], link: [u8; 8], kind: &str) -> 
     Err(Error::new(format!("the rules have no {kind}")))
 }
 
-fn find(file: &Draft, kind: &str) -> Result<usize> {
+pub(super) fn find(file: &Draft, kind: &str) -> Result<usize> {
     (0..file.len()).find(|&object| is_a(file, object, kind)).ok_or_else(|| Error::new(format!("there is no {kind}")))
 }
 
@@ -405,6 +464,94 @@ fn with_parts(objects: Vec<(&Draft, usize)>) -> Result<Vec<(&Draft, usize)>> {
         }
     }
     Ok(out)
+}
+
+/// What the rules of a world say to one of its objects, as the ends of wires from
+/// the interface.
+fn settings_of(main: &Draft, interface: usize, object: &(Guid, Guid)) -> Result<Vec<Vec<u8>>> {
+    let from = main.at(interface)?;
+    let (start, count) = main.list(main.at(0)? + WIRES_AT)?;
+    let wires = (0..count).map(|row| start + WIRE_SIZE * row);
+    wires.filter(|&at| main.target(at) == Some(from) && main.imported(at + POINTER_SIZE) == Some(*object)).map(|at| {
+        let mut wire = main.read(at, WIRE_SIZE)?.to_vec();
+        wire[..2 * POINTER_SIZE].fill(0);
+        Ok(wire)
+    }).collect()
+}
+
+/// Puts sectors and flags in a world. Numbers are those of its objects.
+struct Line<'a> {
+    front: &'a Front,
+    file: &'a mut NewFile,
+    next: usize,
+    links: &'a mut Vec<Row>,
+    wires: &'a mut Vec<Row>,
+    /// Those that become entities.
+    listed: &'a mut Vec<usize>,
+}
+
+impl Line<'_> {
+    /// In the order of `Front::sources`.
+    fn place(&mut self, bases: &[usize], rules: usize, interface: usize, settings: &[Vec<u8>]) -> Result<()> {
+        let front = self.front;
+        for (place, sector) in front.sectors.iter().enumerate() {
+            let number = self.object(front.sector, sector.at)?;
+            let zone = self.shape(&sector.zone)?;
+            self.links.push(linked_row(number, zone, &front::SECTOR_TO_ZONE));
+            self.wires.push(wire_row(number, rules, front::sector_wire(place)));
+            for (place, flag) in sector.flags.iter().enumerate() {
+                let pole = self.object(front.flag, flag.at)?;
+                let area = self.shape(&flag.place)?;
+                self.links.push(linked_row(pole, area, &front::TO_PLACE));
+                self.wires.push(wire_row(pole, number, front::flag_wire(place)));
+                self.wires.extend(settings.iter().map(|setting| wire_row(interface, pole, setting.clone())));
+                for at in &flag.spawns {
+                    let spawn = self.take();
+                    put_spawn(self.file, spawn, *at + Vec3::Y * ABOVE);
+                    self.links.extend(front::TO_SPAWNS.iter().map(|kind| linked_row(pole, spawn, kind)));
+                }
+            }
+        }
+        for (&base, zone) in bases.iter().zip(&front.base_zones) {
+            let Some(zone) = zone else { continue };
+            let zone = self.shape(zone)?;
+            self.links.push(linked_row(base, zone, &front::BASE_TO_ZONE));
+        }
+        Ok(())
+    }
+
+    fn take(&mut self) -> usize {
+        self.next += 1;
+        self.next - 1
+    }
+
+    fn object(&mut self, like: usize, at: Vec3) -> Result<usize> {
+        let number = self.take();
+        let sort = crate::bytes::u32_le(self.front.file.read(self.front.file.at(like)? + NUMBER_AT, 4)?, 0)? & SORT;
+        self.file.put(number, NUMBER_AT, &(sort | (FRONT_NUMBERS + self.listed.len() as u32)).to_le_bytes());
+        self.file.put(number, TRANSFORM_AT, bytemuck::bytes_of(&transform(at)));
+        self.listed.push(number);
+        Ok(number)
+    }
+
+    fn shape(&mut self, outline: &Outline) -> Result<usize> {
+        let number = self.take();
+        let like = self.front.file.at(self.front.shape)?;
+        let corner = |at: &Vec3| Row { data: bytemuck::bytes_of(&at.extend(0.0).to_array()).to_vec(), links: Vec::new() };
+        let rows = outline.corners.iter().map(corner).collect();
+        self.file.link(number, CORNERS_AT, Link::Rows(described(&self.front.file, like + CORNERS_AT)?, rows));
+        self.file.put(number, TALL_AT, &outline.tall.to_le_bytes());
+        Ok(number)
+    }
+}
+
+fn wire_row(from: usize, to: usize, data: Vec<u8>) -> Row {
+    Row { data, links: vec![(0, Link::Object(from)), (POINTER_SIZE, Link::Object(to))] }
+}
+
+fn put_spawn(file: &mut NewFile, spawn: usize, at: Vec3) {
+    file.put(spawn, TRANSFORM_AT, bytemuck::bytes_of(&transform(at)));
+    file.put(spawn, SPAWN_NUMBER_AT, &NO_NUMBER.to_le_bytes());
 }
 
 /// The row of a world that links two of its objects.
@@ -437,7 +584,7 @@ mod tests {
     fn spawn_points_are_apart_and_around_the_middle_of_their_base() {
         let middle = Vec3::new(10.0, 50.0, -20.0);
         for spawns in [1, 5, 16] {
-            let places = spawn_places(&Base { at: middle.to_array(), spawns });
+            let places = spawn_places(&Base { at: middle.to_array(), spawns, zone: Vec::new() });
             assert_eq!(places.len(), spawns);
             for (i, a) in places.iter().enumerate() {
                 assert!(places[i + 1..].iter().all(|b| a.distance(*b) >= BETWEEN_SPAWNS), "{spawns} spawns");

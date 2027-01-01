@@ -36,7 +36,7 @@ fn a_new_map_gets_a_record_and_the_others_keep_theirs() {
     let Some(store) = store() else { return };
     let stock = records(&stock_file(&store));
     let mut file = stock_file(&store);
-    assert!(menu::add_record(&mut file, STOCK, NEW).unwrap());
+    assert!(menu::add_record(&mut file, STOCK, NEW, None).unwrap());
     let file = Draft::parse(&file.to_bytes()).unwrap();
     let new = records(&file);
 
@@ -77,7 +77,7 @@ fn a_new_map_shows_the_loading_screen_of_its_stock_map() {
         (0..count).map(|i| rows + 40 * i).map(|row| (text(row + 24), text(file.target(row + 32).unwrap() + 24))).collect()
     };
     let stock = screens(&file);
-    menu::add_loading_screen(&mut file, &Rename::new("mp_ridge", NEW).unwrap()).unwrap();
+    menu::add_loading_screen(&mut file, &Rename::new("mp_ridge", NEW).unwrap(), NEW, None).unwrap();
     let new = screens(&Draft::parse(&file.to_bytes()).unwrap());
     let ridge = stock.iter().find(|row| row.0.ends_with("/MP_Ridge")).unwrap();
     assert_eq!(new[..stock.len()], stock[..], "the stock maps keep theirs");
@@ -88,4 +88,40 @@ fn a_new_map_shows_the_loading_screen_of_its_stock_map() {
 #[test]
 fn a_text_is_found_by_the_hash_the_game_uses() {
     assert!([0x53E9_6E43, 0x316B_D91B].contains(&menu::text_hash("ID_LVL_RIDGE_NAME")));
+}
+
+#[test]
+fn a_map_with_pictures_of_its_own_shows_them_and_its_place() {
+    const PLACE_AT: usize = 88;
+    let Some(store) = store() else { return };
+    let art = menu::Art::in_folder("mods/beach/menu");
+    let mut file = stock_file(&store);
+    assert!(menu::add_record(&mut file, STOCK, NEW, Some(&art)).unwrap());
+    let file = Draft::parse(&file.to_bytes()).unwrap();
+    let all = records(&file);
+    let [ours, ridge] = [NEW, STOCK].map(|name| file.at(all.iter().find(|record| record.0 == name).unwrap().1).unwrap());
+    let hash = |record: usize, at: usize| file.read(file.target(record + at).unwrap() + HASH_AT, 4).unwrap();
+    assert_eq!(hash(ours, TITLE_AT), menu::text_hash("ID_ARRIVAL_MAP_MP_BEACH").to_le_bytes());
+    assert_eq!(hash(ours, PLACE_AT), menu::text_hash("ID_ARRIVAL_PLACE_MP_BEACH").to_le_bytes());
+    assert_eq!(hash(ridge, PLACE_AT), menu::text_hash("ID_LVL_RIDGE_LOCATION").to_le_bytes(), "the stock map keeps its place");
+    let pictures = |record: usize| [48, 56, 64].map(|at| file.imported(record + at).unwrap());
+    assert!(pictures(ours).iter().all(|picture| !pictures(ridge).contains(picture)), "three pictures of its own");
+}
+
+#[test]
+fn a_map_with_a_loading_screen_of_its_own_shows_it() {
+    const WIDGET_AT: usize = 40;
+    let Some(store) = store() else { return };
+    let file = &store.index.entries[store.find("common/ui/loadingscreen/loadingscreenconfig", "ebx").unwrap()];
+    let mut file = Draft::parse(&store.read(file).unwrap()).unwrap();
+    let art = menu::Art::in_folder("mods/beach/menu");
+    menu::add_loading_screen(&mut file, &Rename::new("mp_ridge", NEW).unwrap(), NEW, Some(&art)).unwrap();
+    let file = Draft::parse(&file.to_bytes()).unwrap();
+    let (rows, count) = file.list(file.at(0).unwrap() + 48).unwrap();
+    let widget = |level: &str| {
+        let row = (0..count).map(|row| rows + 40 * row).find(|row| file.text(file.target(row + 24).unwrap()).unwrap().ends_with(level)).unwrap();
+        file.read(file.target(row + 32).unwrap() + WIDGET_AT, 16).unwrap().to_vec()
+    };
+    assert_eq!(widget("/MP_Beach"), art.screen.1);
+    assert_ne!(widget("/MP_Ridge"), art.screen.1, "the stock map keeps its own");
 }

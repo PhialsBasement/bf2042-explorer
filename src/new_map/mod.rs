@@ -11,9 +11,14 @@ mod far;
 mod level;
 pub mod plan;
 pub mod shapes;
+mod depths;
+mod front;
 mod light;
+mod looks;
 mod sea;
 mod sky;
+mod stands;
+mod terrain;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,6 +34,7 @@ use crate::scenery::{File, Level, Look, NewObject, Place, Source, Surface};
 use crate::stack::Writer;
 use crate::store::Store;
 use crate::{kinds, Error, Result};
+use depths::{Depths, Face};
 use plan::{Mode, Object, Plan, Shape};
 
 /// The stock map that the compiled tables are read from: the game's shaders,
@@ -41,6 +47,8 @@ const RULES: &str = "gamemodes/conquest/level/gm_conquest";
 /// the level itself, so they are the same in all of these.
 const LISTED_IN: &str = "ConquestSmall0 Conquest0";
 const POINTER_SIZE: usize = 8;
+/// How many soldiers can appear around a flag at once.
+const SPAWNS_AT_FLAG: usize = 24;
 const FACE_LIMIT: usize = 100_000;
 
 impl Mode {
@@ -135,9 +143,26 @@ pub fn make(store: &Store, plan: &Plan, folder: &Path, output: &Writer) -> Resul
     });
     let reach = Bounds::around(corners.chain(plan.bases.iter().map(|base| Vec3::from(base.at))));
     let reach = city.reach.map_or(reach, |city| city.with(&reach));
-    let own = level::write(&files, plan, reach, scenery.file(), sky.ids)?;
+    let art = own_path("menu");
+    let menu = plan.menu.as_ref().map(|menu| looks::menu(&files, menu, folder, &art)).transpose()?;
+    let minimap = plan.minimap.as_ref().map(|name| looks::minimap(&files, folder, name, &own_path("minimap"))).transpose()?;
+    let solid = if plan.terrain || !plan.sectors.is_empty() { area::solid_faces(plan, folder)? } else { Vec::new() };
+    let front = (!plan.sectors.is_empty()).then(|| {
+        let tops = objects.iter().flat_map(|(object, places)| places.iter().flat_map(|place| level_face(object.bounds(), place, true)));
+        let floors: Vec<Face> = solid.iter().copied().chain(tops).collect();
+        front::make(&files, plan, &|flag| stands::around(&floors, flag, SPAWNS_AT_FLAG))
+    }).transpose()?;
+    let terrain = plan.terrain.then(|| {
+        let bottoms = objects.iter().flat_map(|(object, places)| places.iter().flat_map(|place| level_face(object.bounds(), place, false)));
+        let faces: Vec<Face> = solid.iter().copied().chain(bottoms).collect();
+        terrain::make(&own_path("terrain"), &Depths::under(&faces, plan.sea.as_ref().map(|sea| sea.level)))
+    }).transpose()?;
+    let own = level::write(&files, plan, reach, scenery.file(), sky.ids, terrain.as_ref().map(|terrain| &terrain.entity), minimap.as_ref(), front.as_ref())?;
     let new_files = objects.iter().flat_map(|(object, _)| object.data()).chain(sky.files.iter().filter_map(File::data)).chain(city.data());
-    let (wanted, left_out) = carry::wanted(&files, plan.mode, own.files().chain(new_files), RULES)?;
+    let (mut wanted, left_out) = carry::wanted(&files, plan.mode, own.files().chain(new_files), RULES)?;
+    if objects.is_empty() {
+        wanted.files.retain(|(_, name)| *name != format!("{bundle}{}", carry::COLLISION));
+    }
     carry::trim_materials(scenery.materials(), &left_out)?;
     let lists = carry::lists(&files, plan.mode, &own, &left_out)?;
 
@@ -149,6 +174,11 @@ pub fn make(store: &Store, plan: &Plan, folder: &Path, output: &Writer) -> Resul
         scenery.save(output)?;
     }
     city.save(output)?;
+    if let Some(terrain) = &terrain {
+        terrain.save(output, &bundle)?;
+    }
+    minimap.iter().flat_map(|minimap| &minimap.files).try_for_each(|file| file.save(output, &bundle))?;
+    menu.iter().try_for_each(|menu| menu.save(output))?;
     for world in &own.all {
         output.file(&format!("{FOLDER}/{}", world.name), kinds::EBX, &world.file)?;
     }
@@ -157,13 +187,23 @@ pub fn make(store: &Store, plan: &Plan, folder: &Path, output: &Writer) -> Resul
     }
     output.only(&wanted)?;
     output.prune()?;
-    output.map(&format!("{LIKE}\n{}\n{LISTED_IN}\n", plan.title.trim()))?;
+    let place = plan.menu.as_ref().map_or(String::new(), |menu| format!("{}\n{art}\n", menu.place.trim()));
+    output.map(&format!("{LIKE}\n{}\n{LISTED_IN}\n{place}", plan.title.trim()))?;
     Ok(Summary {
         files: wanted.files.len(),
         objects: objects.len() + city.objects,
         copies: objects.iter().map(|(_, places)| places.len()).sum::<usize>() + city.copies,
         spawns: plan.bases.iter().map(|base| base.spawns).sum(),
     })
+}
+
+/// The top of a thing, or the lowest that it reaches, as two faces.
+fn level_face(bounds: Bounds, place: &Place, is_top: bool) -> [Face; 2] {
+    let Bounds { low, high } = Bounds::around(bounds.corners().map(|corner| place.turn * corner + place.at));
+    let height = if is_top { high.y } else { low.y };
+    let corner = |x: f32, z: f32| Vec3::new(x, height, z);
+    let [across, along] = [corner(high.x, low.z), corner(low.x, high.z)];
+    [[corner(low.x, low.z), across, along], [across, along, corner(high.x, high.z)]]
 }
 
 /// Where a file is that the plan names.

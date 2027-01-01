@@ -6,6 +6,12 @@ use serde::Deserialize;
 use crate::{Error, Result};
 
 /// A map's name has this many letters, like the stock map its tables are from.
+/// As many as the rules have places for.
+const SECTORS_LIMIT: usize = 10;
+const FLAGS_LIMIT: usize = 5;
+/// Of a flag, in metres.
+const MIN_RADIUS: f32 = 5.0;
+const MAX_RADIUS: f32 = 100.0;
 const NAME_LENGTH: usize = 8;
 const TEAMS: usize = 2;
 /// The game keeps levels inside this, in metres from the middle.
@@ -38,8 +44,22 @@ pub struct Plan {
     /// None for a map without one.
     #[serde(default)]
     pub sea: Option<Sea>,
+    /// Whether there is a terrain below everything. The game draws the outlines
+    /// of sectors and bases with its heights. Nothing may be below 0 then.
+    #[serde(default)]
+    pub terrain: bool,
+    /// What the menu shows of it. Without this it is what its stock map has.
+    #[serde(default)]
+    pub menu: Option<Menu>,
+    /// A PNG of the whole world from above, north up, for the minimap and the
+    /// large map.
+    #[serde(default)]
+    pub minimap: Option<String>,
     /// One for each team.
     pub bases: Vec<Base>,
+    /// A to J, in order. Their zones need a terrain.
+    #[serde(default)]
+    pub sectors: Vec<Sector>,
     #[serde(default)]
     pub objects: Vec<Object>,
     /// Parts of a large map, each of which the game loads by itself.
@@ -87,6 +107,22 @@ pub enum Mode {
     #[default]
     ConquestSmall0,
     Conquest0,
+}
+
+/// Pictures are PNG files beside the plan.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Menu {
+    /// Where the map is, in words.
+    pub place: String,
+    /// The same on a small map of the world, 128 by 96.
+    pub pin: String,
+    /// For its tile, 312 by 144.
+    pub small: String,
+    /// For its page, 1920 by 768.
+    pub large: String,
+    /// While it loads, 3440 by 1360. The left is best dark, as there is text.
+    pub loading: String,
 }
 
 /// Flat, and as wide as the world.
@@ -137,6 +173,32 @@ pub struct Base {
     pub at: [f32; 3],
     #[serde(default = "spawns")]
     pub spawns: usize,
+    /// The corners of its zone on the map, as x and z.
+    #[serde(default)]
+    pub zone: Vec<[f32; 2]>,
+}
+
+/// A part of the map that is held by who has its flags.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sector {
+    /// The corners of its zone, as x and z.
+    pub zone: Vec<[f32; 2]>,
+    pub flags: Vec<Flag>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Flag {
+    /// Where its pole stands, on the ground, in metres.
+    pub at: [f32; 3],
+    /// How near one has to be to take it, in metres.
+    #[serde(default = "flag_radius")]
+    pub radius: f32,
+}
+
+fn flag_radius() -> f32 {
+    30.0
 }
 
 fn spawns() -> usize {
@@ -201,6 +263,9 @@ impl Plan {
         if self.bases.iter().any(|base| base.spawns == 0 || base.spawns > SPAWN_LIMIT) {
             return Err(Error::new(format!("a base has from 1 to {SPAWN_LIMIT} spawns")));
         }
+        if self.menu.as_ref().is_some_and(|menu| menu.place.trim().is_empty() || menu.place.contains('\n')) {
+            return Err(Error::new("the place has to be one line"));
+        }
         if let Some(sea) = &self.sea {
             sea.check()?;
         }
@@ -229,11 +294,36 @@ impl Plan {
                 return Err(Error::new(format!("{at:?} is outside of the world, which is {WORLD_LIMIT} m to each side")));
             }
         }
+        self.check_sectors()?;
         let turns = self.objects.iter().flat_map(|object| object.places.iter().map(|place| place.turn));
         if !turns.chain([self.sun.direction, self.sun.height]).all(f32::is_finite) {
             return Err(Error::new("an angle is no number"));
         }
         self.check_areas(&is_plain)
+    }
+
+    fn check_sectors(&self) -> Result<()> {
+        if self.sectors.len() > SECTORS_LIMIT {
+            return Err(Error::new(format!("a map has at most {SECTORS_LIMIT} sectors, and this has {}", self.sectors.len())));
+        }
+        let zones = self.sectors.iter().map(|sector| &sector.zone).chain(self.bases.iter().map(|base| &base.zone).filter(|zone| !zone.is_empty()));
+        for zone in zones {
+            if zone.len() < 3 || zone.iter().flatten().any(|metres| !metres.is_finite() || metres.abs() > WORLD_LIMIT) {
+                return Err(Error::new(format!("{zone:?} is no zone")));
+            }
+            if !self.terrain {
+                return Err(Error::new("zones need a terrain, as the game crashes without one"));
+            }
+        }
+        for sector in &self.sectors {
+            if sector.flags.is_empty() || sector.flags.len() > FLAGS_LIMIT {
+                return Err(Error::new(format!("a sector has 1 to {FLAGS_LIMIT} flags, and this has {}", sector.flags.len())));
+            }
+            if let Some(flag) = sector.flags.iter().find(|flag| !(MIN_RADIUS..=MAX_RADIUS).contains(&flag.radius) || flag.at.iter().any(|metres| !metres.is_finite() || metres.abs() > WORLD_LIMIT)) {
+                return Err(Error::new(format!("a flag cannot be at {:?} with a radius of {} m", flag.at, flag.radius)));
+            }
+        }
+        Ok(())
     }
 
     fn check_areas(&self, is_plain: &dyn Fn(&str) -> bool) -> Result<()> {

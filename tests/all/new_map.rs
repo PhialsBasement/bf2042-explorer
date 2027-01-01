@@ -482,3 +482,141 @@ fn a_plan_that_cannot_be_a_map_is_an_error() {
         assert!(!matches!(result, Ok(Ok(()))), "{field} {value} was taken");
     }
 }
+
+/// Ours is written from nothing. A stock map's terrain that only got our heights
+/// kept the rest of its data, and the city was hidden from afar.
+#[test]
+fn a_terrain_is_our_own_and_has_our_heights() {
+    const SIDE: usize = 265;
+    const HIGHEST: f32 = 512.0;
+    // the terrain stays 40 m below the lowest that the objects reach
+    const BOTTOM: f32 = 10.0;
+    const TILES: usize = 16;
+    // behind the heights, in bytes: their lowest and highest, the grids that hide
+    // what is behind the land, marks, and a picture of the ground
+    const HIDING_AT: usize = 2 * SIDE * SIDE + 1364;
+    const HIDING_SIZE: usize = 2994;
+    const TILE_SIZE: usize = HIDING_AT + HIDING_SIZE + 67 * 67 + 132 * 132;
+    let mut plan: serde_json::Value = serde_json::from_str(OTHER).unwrap();
+    plan["terrain"] = true.into();
+    plan["sea"] = serde_json::Value::Null;
+    plan["objects"] = serde_json::json!([{ "name": "ground", "shape": { "box": [100, 10, 60] }, "places": [{ "at": [0, 50, 0] }] }]);
+    let folder = tempfile::tempdir().unwrap();
+    let Some(target) = made(&serde_json::from_value(plan).unwrap(), folder.path()) else { return };
+    let map = target.path().join("MP_Other");
+
+    let level = own(target.path(), "MP_Other", "mp_ridge");
+    let terrain = (0..level.len()).find(|&object| level.kind(object).unwrap().name == "TerrainEntityData").map(|object| level.at(object).unwrap());
+    let (objects, listed) = level.list(level.at(0).unwrap() + 72).unwrap();
+    assert!((0..listed).any(|row| terrain.is_some() && level.target(objects + 8 * row) == terrain), "the game makes an entity of the terrain");
+
+    assert_eq!(level.read(terrain.unwrap() + 176, 1).unwrap(), [0], "the client crashes when it draws a terrain without a shader");
+
+    let carried = std::fs::read_to_string(map.join("only.files")).unwrap();
+    let ours = files(&map).into_iter().map(|path| path.to_string_lossy().into_owned());
+    let stock: Vec<String> = carried.lines().map(str::to_owned).chain(ours).filter(|name| name.contains("ridge_terrain")).collect();
+    assert!(stock.is_empty(), "files of a stock terrain: {stock:?}");
+
+    assert!(files(&map).iter().any(|path| path.ends_with("terrain.decals.terrain_decals")), "the client crashes on a terrain without decals");
+    let tree = files(&map).into_iter().find(|path| path.ends_with("terrain.streamingtree.terrain_tree")).expect("no tree");
+    let tree = std::fs::read(tree).unwrap();
+    let in_tree: HashSet<&[u8]> = tree.windows(16).collect();
+    let id = |path: &PathBuf| bf2042_explorer::bytes::from_hex(path.file_stem().unwrap().to_str().unwrap()).unwrap();
+    let chunks = files(&map).into_iter().filter(|path| path.extension().is_some_and(|end| end == "chunk"));
+    let tiles: Vec<PathBuf> = chunks.filter(|path| in_tree.contains(id(path).as_slice())).collect();
+    assert_eq!(tiles.len(), TILES);
+    for tile in tiles {
+        let data = std::fs::read(&tile).unwrap();
+        assert_eq!(data.len(), TILE_SIZE, "a tile has all parts that stock tiles have");
+        assert!(data[HIDING_AT..HIDING_AT + HIDING_SIZE].iter().all(|byte| *byte == 0), "the terrain hides nothing");
+        let heights: Vec<u16> = data[..2 * SIDE * SIDE].as_chunks().0.iter().map(|height| u16::from_le_bytes(*height)).collect();
+        let wrong = heights.iter().find(|height| (f32::from(**height) / 65536.0 * HIGHEST - BOTTOM).abs() > 0.05);
+        assert!(wrong.is_none(), "{} is {wrong:?} high", tile.display());
+    }
+}
+
+/// Each tile has another grey, so that a wrong place shows.
+#[test]
+fn a_minimap_shows_each_part_of_the_picture_in_its_place() {
+    use bf2042_explorer::texture::Texture;
+    let folder = tempfile::tempdir().unwrap();
+    let grey = |column: u32, row: u32| (column * 15 + row) as u8;
+    image::RgbaImage::from_fn(4096, 4096, |x, y| image::Rgba([grey(x / 256, y / 256), 0, 0, 255])).save(folder.path().join("above.png")).unwrap();
+    let mut plan: serde_json::Value = serde_json::from_str(OTHER).unwrap();
+    plan["minimap"] = "above.png".into();
+    plan["objects"] = serde_json::json!([{ "name": "ground", "shape": { "box": [100, 10, 60] }, "places": [{ "at": [0, 50, 0] }] }]);
+    let Some(target) = made(&serde_json::from_value(plan).unwrap(), folder.path()) else { return };
+    assert_eq!(count(&own(target.path(), "MP_Other", "mp_ridge"), "Minimap2DEntityData"), 1);
+    let all = files(&target.path().join("MP_Other"));
+    let find = |end: &str| std::fs::read(all.iter().find(|path| path.to_string_lossy().ends_with(end)).unwrap_or_else(|| panic!("no {end}"))).unwrap();
+    for (column, row) in [(0, 0), (15, 0), (3, 12), (15, 15)] {
+        let texture = Texture::parse(&find(&format!("minimap_0_{column}_{row}.texture"))).unwrap();
+        let pixels = find(&format!("{}.chunk", bf2042_explorer::bytes::hex(&texture.chunk)));
+        let seen = texture.picture(&pixels, 0).unwrap().get_pixel(128, 128).0[0];
+        assert!(seen.abs_diff(grey(column, row)) <= 2, "column {column}, row {row} is {seen} and not {}", grey(column, row));
+    }
+    let level = own(target.path(), "MP_Other", "mp_ridge");
+    let (links, linked) = level.list(level.at(0).unwrap() + 48).unwrap();
+    let minimap = (0..level.len()).find(|&object| level.kind(object).unwrap().name == "Minimap2DEntityData").map(|object| level.at(object).unwrap());
+    let boxes: Vec<usize> = (0..linked).map(|row| links + 24 * row).filter(|&row| level.target(row) == minimap).map(|row| level.target(row + 8).unwrap()).collect();
+    assert_eq!(boxes.len(), 2, "what the picture shows, and where the map opens");
+    for at in boxes {
+        let sizes = [80, 88, 96, 104].map(|field| f32::from_le_bytes(level.read(at + field, 4).unwrap().try_into().unwrap()));
+        assert_eq!(sizes, [0.0, 0.0, 2048.0, 2048.0], "the whole world, 4096 m wide");
+    }
+
+    let rows = Draft::parse(&find("mods/other/minimap.ebx")).unwrap();
+    assert_eq!(rows.list(rows.at(0).unwrap() + 32).unwrap().1, 341, "16 by 16 tiles and all that are coarser");
+}
+
+/// Water without its waves was not drawn, and a minimap without its boxes was
+/// empty: the stock map links such objects to others, and we had left that out.
+#[test]
+fn a_level_keeps_all_links_of_the_objects_it_takes() {
+    use bf2042_explorer::{archive::Guid, kinds};
+    const LINKS: usize = 48;
+    const LINK_SIZE: usize = 24;
+    let folder = tempfile::tempdir().unwrap();
+    image::RgbaImage::new(4096, 4096).save(folder.path().join("above.png")).unwrap();
+    let mut plan: serde_json::Value = serde_json::from_str(OTHER).unwrap();
+    plan["minimap"] = "above.png".into();
+    plan["terrain"] = true.into();
+    plan["objects"] = serde_json::json!([{ "name": "ground", "shape": { "box": [100, 10, 60] }, "places": [{ "at": [0, 50, 0] }] }]);
+    let Some(target) = made(&serde_json::from_value(plan).unwrap(), folder.path()) else { return };
+    let level = own(target.path(), "MP_Other", "mp_ridge");
+    let store = store().unwrap();
+
+    // a copied object keeps its type and its number, which is behind its head
+    type Name = (String, Vec<u8>);
+    let name = |file: &Draft, object: usize| -> Name { (file.kind(object).unwrap().name.clone(), file.read(file.at(object).unwrap() + 24, 4).unwrap().to_vec()) };
+    let links = |file: &Draft| -> Vec<usize> {
+        let (start, count) = file.list(file.at(0).unwrap() + LINKS).unwrap_or_default();
+        (0..count).map(|row| start + LINK_SIZE * row).collect()
+    };
+    let kind = |file: &Draft, at: usize| file.read(at + 20, 4).unwrap().to_vec();
+    let ours: HashSet<Name> = (1..level.len()).map(|object| name(&level, object)).collect();
+    let object_at: HashMap<usize, usize> = (0..level.len()).map(|object| (level.at(object).unwrap(), object)).collect();
+    let linked: HashSet<(Name, Vec<u8>)> = links(&level).into_iter().filter_map(|at| Some((name(&level, object_at[&level.target(at)?]), kind(&level, at)))).collect();
+
+    let worlds = store.index.entries.par_iter().filter(|entry| store.kind(entry) == kinds::EBX && entry.path.starts_with(&format!("{FOLDER}/")));
+    let stock: HashMap<Guid, Draft> = worlds.filter_map(|entry| Draft::parse(&store.read(entry).ok()?).ok()).map(|file| (file.guid(), file)).collect();
+    let mut checked = 0;
+    let mut missing = BTreeSet::new();
+    for file in stock.values().filter(|file| file.kind(0).is_some_and(|kind| ["SubWorldData", "LevelData", "WorldData"].contains(&kind.name.as_str()))) {
+        for at in links(file) {
+            let Some((from, id)) = file.imported(at) else { continue };
+            let Some(from) = stock.get(&from) else { continue };
+            let Some(object) = (0..from.len()).find(|&object| from.object_guid(object) == Some(id)) else { continue };
+            let object = name(from, object);
+            if object.1 == [0; 4] || !ours.contains(&object) {
+                continue;
+            }
+            checked += 1;
+            if !linked.contains(&(object.clone(), kind(file, at))) {
+                missing.insert((object.0, bf2042_explorer::bytes::hex(&kind(file, at))));
+            }
+        }
+    }
+    assert!(checked >= 4, "the links of the water and of the minimap are seen, but only {checked} were");
+    assert!(missing.is_empty(), "objects of the level without a link of theirs: {missing:?}");
+}

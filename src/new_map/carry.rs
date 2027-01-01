@@ -22,7 +22,7 @@ const TABLES: [&str; 9] = [
 const SHADER_TABLE: &str = "/shaderdb";
 const UPDATES: &str = "updatepassgraph";
 /// Only the level has scenery.
-const COLLISION: &str = "/staticmodelgroup.physics";
+pub const COLLISION: &str = "/staticmodelgroup.physics";
 /// What the server and the players' games keep the same.
 const REGISTRY: &str = "_networkregistry_win32";
 const UNLOCKS: &str = "_unlocks_win32";
@@ -186,8 +186,12 @@ pub fn lists(files: &Files, mode: Mode, own: &Worlds, left_out: &HashSet<Guid>) 
         for end in [REGISTRY, UNLOCKS] {
             let path = format!("{FOLDER}/{world}{end}");
             if files.store.find(&path, crate::kinds::EBX).is_some() {
-                let areas: &[_] = if world == LIKE && end == REGISTRY { &own.areas } else { &[] };
-                let list = trim(files, &path, own, left_out, areas)?;
+                let added: &[_] = match end {
+                    REGISTRY if world == LIKE => &own.areas,
+                    REGISTRY if world == mode.file() => &own.front,
+                    _ => &[],
+                };
+                let list = trim(files, &path, own, left_out, added)?;
                 out.push((path, list));
             }
         }
