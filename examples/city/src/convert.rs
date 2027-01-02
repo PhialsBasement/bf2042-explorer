@@ -457,6 +457,40 @@ fn plan(objects: &[Object], ground: &[Ground]) -> Value {
     plan
 }
 
+/// The same city for Breakthrough, as a map has one mode.
+fn breakthrough(mut plan: Value) -> Value {
+    let own: Value = serde_json::from_str(include_str!("push.json")).expect("push.json is part of this program");
+    for part in ["bases", "sectors"] {
+        plan[part] = own[part].clone();
+    }
+    plan["mod_name"] = json!("vicebt");
+    plan["name"] = json!("MP_Vicbt");
+    plan["mode"] = json!("Breakthrough0");
+    // the game has room for three parts here, so two are one
+    if let Some(parts) = plan["factions"][0]["briefing"].as_array_mut().filter(|parts| parts.len() == 4) {
+        let words = [&parts[2], &parts[3]].map(|part| part["text"].as_str().unwrap_or_default()).join(" ");
+        parts.truncate(2);
+        parts.push(json!({ "sound": "factions/voices/quandalia_34.wav", "text": words }));
+    }
+    plan
+}
+
+/// The flags, soldiers and voices of the factions. They are
+/// beside this program's source.
+fn copy_factions(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_factions(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
 fn write_data(game: &Path, out: &Path, source: &Source, kept: &[&Place]) -> Result<()> {
     let text = |path: &str| std::fs::read(game.join(path)).map(|data| String::from_utf8_lossy(&data).into_owned()).map_err(|e| Error(format!("{path}: {e}")));
     std::fs::write(out.join("spots.json"), include_str!("spots.json"))?;
@@ -522,7 +556,10 @@ pub fn run(game: &Path, out: &Path, wanted: &Wanted) -> Result<()> {
         clean(out, &objects, &ground)?;
     }
     if wanted.has("plan") {
-        write_json(&out.join("map.json"), &plan(&objects, &ground))?;
+        let plan = plan(&objects, &ground);
+        write_json(&out.join("map.json"), &plan)?;
+        write_json(&out.join("breakthrough.json"), &breakthrough(plan))?;
+        copy_factions(&Path::new(env!("CARGO_MANIFEST_DIR")).join("factions"), &out.join("factions"))?;
     }
 
     let placed = |level: fn(&Object) -> usize| objects.iter().map(|o| level(o) * o.places.len()).sum();

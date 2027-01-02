@@ -13,8 +13,32 @@
     "loading": "loading.png"
   },
   "factions": [
-    { "id": "QuandalianKingdom", "name": "Quandalian Kingdom", "short": "QK", "emblem": "quandalia.svg" },
-    { "id": "Tungtungania", "name": "Tungtungania", "short": "TT", "emblem": "tungtungania.svg" }
+    {
+      "id": "QuandalianKingdom", "name": "Quandalian Kingdom", "short": "QK", "emblem": "factions/quandalia.svg",
+      "briefing": [
+        { "sound": "factions/voices/quandalia_1.wav", "text": "What's up guys, it's Quandale Dingle here. I just escaped prison. I'm currently on the run after committing multiple felonies in a gated community. And I will be declaring war on Italy." },
+        { "sound": "factions/voices/quandalia_2.wav", "text": "I trapped a prison guard's head in an air fryer. My buddy, Quintalius Barnacle Jones Jr., got smacked in the head with a rhinoceros horn, then he astral projected." },
+        { "sound": "factions/voices/quandalia_3.wav", "text": "I created an explosive bomb and put it in my uncle's Nissan Altima until it went boom." },
+        { "sound": "factions/voices/quandalia_4.wav", "text": "After that, I will take over the world. And I will be at the nearest McDonald's signing autographs. Oh no, grandma!" }
+      ],
+      "soldier": {
+        "bodies": ["factions/quandale/body0.glb", "factions/quandale/body1.glb", "factions/quandale/body2.glb", "factions/quandale/body3.glb"],
+        "arms": "factions/quandale/arms.glb", "picture": "factions/quandale/quandale.png"
+      }
+    },
+    {
+      "id": "Tungtungania", "name": "Tungtungania", "short": "TT", "emblem": "factions/tungtungania.svg",
+      "briefing": [
+        { "sound": "factions/voices/tungtungania_1.wav", "text": "Tung, tung, tung, warriors! The drums have spoken, and Quandalia sleeps." },
+        { "sound": "factions/voices/tungtungania_2.wav", "text": "Take the beach, take the boulevard, and hit anything that says \"Quandale Dingle here\"." },
+        { "sound": "factions/voices/tungtungania_3.wav", "text": "Nobody goes home until every one of their flags is a drum." }
+      ],
+      "soldier": {
+        "bodies": ["factions/sahur/body0.glb", "factions/sahur/body1.glb", "factions/sahur/body2.glb", "factions/sahur/body3.glb"],
+        "arms": "factions/sahur/arms.glb", "picture": "factions/sahur/sahur.png",
+        "carries": { "model": "factions/sahur/bat.glb", "bone": "Spine2" }
+      }
+    }
   ],
   "minimap": "minimap.png",
   "terrain": true,
