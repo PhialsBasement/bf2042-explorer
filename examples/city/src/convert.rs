@@ -449,7 +449,7 @@ fn plan(objects: &[Object], ground: &[Ground]) -> Value {
     let areas: Vec<Value> = areas.collect();
     let mut plan: Value = serde_json::from_str(include_str!("plan.json")).expect("plan.json is part of this program");
     let spots: Value = serde_json::from_str(include_str!("spots.json")).expect("spots.json is part of this program");
-    let bases = spots["bases"].as_array().into_iter().flatten().map(|base| json!({ "at": base["at"], "spawns": SPAWNS, "zone": base["zone"], "vehicles": base["vehicles"] }));
+    let bases = spots["bases"].as_array().into_iter().flatten().map(|base| json!({ "at": base["at"], "spawns": SPAWNS, "zone": base["zone"], "vehicles": base["vehicles"], "limits": base["limits"] }));
     plan["bases"] = bases.collect();
     let sectors = spots["sectors"].as_array().into_iter().flatten().map(|sector| json!({ "zone": sector["zone"], "flags": sector["flags"] }));
     plan["sectors"] = sectors.collect();

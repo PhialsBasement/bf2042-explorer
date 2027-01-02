@@ -100,6 +100,15 @@ const FIELDS_AT: usize = 24;
 const FIELD_SIZE: usize = 56;
 const FIELD_VALUE_AT: usize = 24;
 const FIELD_ID_AT: usize = 52;
+const FIELD_TYPE_AT: usize = 8;
+/// What the type of a whole number looks like there.
+const WHOLE: [u8; 8] = [0xe7, 0x01, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff];
+/// The inputs of the rules for how many vehicles each team can
+/// have, by their ids: `VehicleLimit_Team1_Light` and so on.
+const LIGHT_LIMITS: [u32; 2] = [0xbe8b_e3ba, 0xe5c0_51f9];
+const AIR_LIMITS: [u32; 2] = [0x5cc3_eb82, 0x3217_b6c1];
+/// As the game's maps have them on these wires.
+const WIRE_FLAGS: [u8; 4] = [0x13, 0, 0, 0];
 /// How far the deploy screen is seen from, for each metre to the map's corner.
 /// The game's maps have about this too.
 const VIEW_DISTANCE: f32 = 1.2;
@@ -349,6 +358,19 @@ impl Draw<'_> {
             let id = |number: &usize| picks[number - 1].guid.map(|id| (main.guid(), id));
             out.front.extend(listed.iter().filter_map(id));
         }
+        let limits = vehicle_limits(self.bases);
+        if !limits.is_empty() {
+            let rules = self.placed.iter().position(|(file, object)| files.placed(file, *object) == Some(RULES)).ok_or_else(|| Error::new("the vehicles have no rules"))? + 1;
+            let number = self.placed.len() + self.for_all.len() + 1;
+            let fields = main.at(interface)? + FIELDS_AT;
+            let Some(Link::Rows(list, mut rows)) = assembly.link_at(main, fields)? else { return Err(Error::new("the mode has no settings")) };
+            let like = constant(main, fields, &rows)?;
+            for (input, limit) in limits {
+                rows.push(constant_row(&like, input, limit));
+                wires.push(wire_row(number, rules, limit_wire(input)));
+            }
+            file.link(number, FIELDS_AT, Link::Rows(list, rows));
+        }
         // the world itself is the first object of its file
         links.extend(self.links.iter().map(|link| linked_row(link.from + 1, link.to + 1, &link.kind)));
         let at = main.at(0)?;
@@ -441,6 +463,36 @@ impl Draw<'_> {
         }
         links
     }
+}
+
+/// What the rules take as vehicle limits, for each team.
+fn vehicle_limits(bases: &[Base]) -> Vec<(u32, u32)> {
+    let teams = bases.iter().zip(LIGHT_LIMITS.into_iter().zip(AIR_LIMITS));
+    let all = teams.flat_map(|(base, (light, air))| [(light, base.limits.light), (air, base.limits.air_transport)]);
+    all.filter_map(|(input, limit)| Some((input, limit?))).collect()
+}
+
+/// A setting of the mode's that is a whole number.
+fn constant(main: &Draft, fields: usize, rows: &[Row]) -> Result<Row> {
+    let (start, _) = main.list(fields)?;
+    let is_whole = |row: &usize| main.read(start + FIELD_SIZE * row + FIELD_TYPE_AT, WHOLE.len()).is_ok_and(|kind| kind == WHOLE);
+    (0..rows.len()).find(is_whole).map(|row| rows[row].clone()).ok_or_else(|| Error::new("the mode has no setting that is a number"))
+}
+
+fn constant_row(like: &Row, id: u32, value: u32) -> Row {
+    let mut row = like.clone();
+    row.data[FIELD_ID_AT..][..4].copy_from_slice(&id.to_le_bytes());
+    for (at, link) in &mut row.links {
+        if let (&mut FIELD_VALUE_AT, Link::Boxed(boxed)) = (at, link) {
+            boxed.value = Row { data: value.to_le_bytes().to_vec(), links: Vec::new() };
+        }
+    }
+    row
+}
+
+/// From a setting to the input of the rules with the same id.
+fn limit_wire(input: u32) -> Vec<u8> {
+    [[0; 2 * POINTER_SIZE].as_slice(), &WIRE_FLAGS, &input.to_le_bytes(), &input.to_le_bytes(), &[0; 4]].concat()
 }
 
 /// The objects of a layer that place one of these files.
@@ -628,7 +680,7 @@ mod tests {
     fn spawn_points_are_apart_and_around_the_middle_of_their_base() {
         let middle = Vec3::new(10.0, 50.0, -20.0);
         for spawns in [1, 5, 16] {
-            let places = spawn_places(&Base { at: middle.to_array(), spawns, zone: Vec::new(), vehicles: Default::default() });
+            let places = spawn_places(&Base { at: middle.to_array(), spawns, zone: Vec::new(), vehicles: Default::default(), limits: Default::default() });
             assert_eq!(places.len(), spawns);
             for (i, a) in places.iter().enumerate() {
                 assert!(places[i + 1..].iter().all(|b| a.distance(*b) >= BETWEEN_SPAWNS), "{spawns} spawns");

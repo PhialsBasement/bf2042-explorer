@@ -17,6 +17,8 @@ const NAME_LENGTH: usize = 8;
 const TEAMS: usize = 2;
 /// The game's own bases have up to 40.
 const PARKS_LIMIT: usize = 40;
+/// One for each player of a side on a small map.
+const VEHICLES_LIMIT: u32 = 32;
 /// Levels of detail that the game has for a soldier.
 const BODIES_LIMIT: usize = 5;
 /// The game keeps levels inside this, in metres from the middle.
@@ -249,6 +251,19 @@ pub struct Base {
     pub zone: Vec<[f32; 2]>,
     #[serde(default)]
     pub vehicles: Vehicles,
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+/// How many vehicles the base's team can have at a time. Without
+/// a number it is what the game gives its small maps.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct Limits {
+    /// Cars, hovercraft and hoverbikes, all together.
+    pub light: Option<u32>,
+    /// Aircraft that carry a squad.
+    pub air_transport: Option<u32>,
 }
 
 /// Where vehicles of each sort appear. Those without a place all
@@ -371,6 +386,9 @@ impl Plan {
             let is_wrong = |park: &&&Park| !park.facing.is_finite() || park.at.iter().any(|metres| !metres.is_finite() || metres.abs() > WORLD_LIMIT);
             if let Some(park) = parks.iter().find(is_wrong) {
                 return Err(Error::new(format!("no vehicle can be at {:?}", park.at)));
+            }
+            if let Some(limit) = [base.limits.light, base.limits.air_transport].into_iter().flatten().find(|limit| *limit > VEHICLES_LIMIT) {
+                return Err(Error::new(format!("a team has at most {VEHICLES_LIMIT} vehicles of a class, and this has {limit}")));
             }
             if parks.len() > PARKS_LIMIT {
                 return Err(Error::new(format!("a base has at most {PARKS_LIMIT} places for vehicles, and this has {}", parks.len())));

@@ -153,6 +153,10 @@ again. Everyone who plays the map needs the mod.
   degrees clockwise from the north. Aircraft appear in flight, so theirs are in
   the air. Without places all vehicles appear at the base itself. Making the map
   checks that each has room.
+- A base's `limits` say how many vehicles its team can have at a time: `light`
+  ones (cars, hovercraft and hoverbikes together) and `air_transport`. Without
+  them it is what the game gives its small maps, 2 and 1, which is very little
+  on a large map.
 - `terrain` puts ground under everything, out of sight. The game needs it for
   the outlines of zones, and nothing may be below 0 then. It is written from
   nothing, with heights from the plan's own objects.

@@ -1,5 +1,6 @@
 //! Checks for the places of vehicles at a base.
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::store;
 use bf2042_explorer::{archive::Guid, ebx_write::Draft, new_map::{make, plan::Plan}, stack::Writer, store::Store};
@@ -12,7 +13,7 @@ const PLAN: &str = r#"{
       "planes": [{ "at": [-40, 90, 0], "facing": 90 }], "helicopters": [{ "at": [-60, 80, 40], "facing": 0 }],
       "heavy": [{ "at": [-20, 10, -30], "facing": 180 }], "light": [{ "at": [-20, 10, 30], "facing": 270 }], "amphibious": [{ "at": [-60, 10, -40], "facing": 90 }]
     } },
-    { "at": [40, 10, 0], "spawns": 2 }
+    { "at": [40, 10, 0], "spawns": 2, "limits": { "light": 9, "air_transport": 3 } }
   ],
   "objects": [{ "name": "ground", "shape": { "box": [200, 10, 120] }, "places": [{ "at": [0, 0, 0] }] }]
 }"#;
@@ -36,14 +37,58 @@ fn links(store: &Store) -> HashMap<[u8; 4], String> {
     }).collect()
 }
 
+fn made(store: &Store) -> Draft {
+    static MADE: OnceLock<Vec<u8>> = OnceLock::new();
+    let file = MADE.get_or_init(|| {
+        let target = tempfile::tempdir().unwrap();
+        let plan: Plan = serde_json::from_str(PLAN).unwrap();
+        make(store, &plan, target.path(), &Writer::at(&target.path().join("made"))).unwrap();
+        std::fs::read(target.path().join("made/season01/game/levels/mp_ridge/conquestsmall0.ebx")).unwrap()
+    });
+    Draft::parse(file).unwrap()
+}
+
+/// The numbers that a world's own settings give the rules, by
+/// the inputs for team 1 and 2: light, then air transport. Each
+/// comes with the wire's flags.
+fn limits(file: &Draft, rules: Guid) -> Vec<Option<(u32, u32)>> {
+    let word = |at: usize| u32::from_le_bytes(file.read(at, 4).unwrap().try_into().unwrap());
+    let interface = (0..file.len()).find(|&object| file.kind(object).unwrap().name == "InterfaceDescriptorData").unwrap();
+    let (fields, count) = file.list(file.at(interface).unwrap() + 24).unwrap();
+    let (wires, wired) = file.list(file.at(0).unwrap() + 40).unwrap();
+    [0xbe8b_e3ba, 0xe5c0_51f9, 0x5cc3_eb82, 0x3217_b6c1].into_iter().map(|input| {
+        let wires: Vec<usize> = (0..wired).map(|row| wires + 32 * row).filter(|&wire| word(wire + 20) == input && file.target(wire) == file.at(interface).ok()).collect();
+        assert!(wires.len() < 2, "an input has one source");
+        let wire = *wires.first()?;
+        let to = (0..file.len()).find(|&object| file.at(object).ok() == file.target(wire + 8)).unwrap();
+        let places = (24..file.size(to).unwrap()).step_by(8).filter_map(|field| file.imported(file.at(to).unwrap() + field));
+        assert!(places.map(|(id, _)| id).any(|id| id == rules), "it goes to the rules");
+        let field = (0..count).map(|row| fields + 56 * row).find(|&field| word(field + 52) == word(wire + 24)).unwrap();
+        assert_eq!(file.read(field + 8, 8).unwrap(), [0xe7, 1, 0, 0x80, 255, 255, 255, 255], "it is a whole number");
+        Some((word(file.target(field + 24).unwrap()), word(wire + 16)))
+    }).collect()
+}
+
+/// As a stock map does it: Stadium has 7 light vehicles and 2
+/// aircraft for each team.
+#[test]
+fn a_team_has_as_many_vehicles_as_the_plan_says() {
+    let Some(store) = store() else { return };
+    let rules = store.index.entries[store.find("gamemodes/conquest/level/gm_conquest", "ebx").unwrap()].guid.unwrap();
+    assert_eq!(limits(&made(store), rules), [None, Some((9, 0x13)), None, Some((3, 0x13))], "and the other team what the game gives it");
+
+    let stadium = store.find("season07_1/game/levels/mp/mp_stadium/conquest0", "ebx").unwrap();
+    let stadium = Draft::parse(&store.read(&store.index.entries[stadium]).unwrap()).unwrap();
+    let word = |at: usize| u32::from_le_bytes(stadium.read(at, 4).unwrap().try_into().unwrap());
+    let (wires, count) = stadium.list(stadium.at(0).unwrap() + 40).unwrap();
+    let light: Vec<u32> = (0..count).map(|row| wires + 32 * row).filter(|&wire| word(wire + 20) == 0xbe8b_e3ba).map(|wire| word(wire + 16)).collect();
+    assert!(light.contains(&0x13), "the game's own wire is like ours");
+}
+
 #[test]
 fn each_sort_of_vehicle_has_its_own_places() {
     let Some(store) = store() else { return };
-    let target = tempfile::tempdir().unwrap();
-    let plan: Plan = serde_json::from_str(PLAN).unwrap();
-    make(store, &plan, target.path(), &Writer::at(&target.path().join("made"))).unwrap();
-    let rules = target.path().join("made/season01/game/levels/mp_ridge/conquestsmall0.ebx");
-    let file = Draft::parse(&std::fs::read(rules).unwrap()).unwrap();
+    let file = made(store);
     let known = links(store);
     assert_eq!(known.len(), 5);
     let (start, count) = file.list(file.at(0).unwrap() + 48).unwrap();

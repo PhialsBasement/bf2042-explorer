@@ -154,7 +154,7 @@ mod tests {
     }
 
     fn base(vehicles: Vehicles) -> Base {
-        Base { at: [0.0, 20.0, 0.0], spawns: 1, zone: Vec::new(), vehicles }
+        Base { at: [0.0, 20.0, 0.0], spawns: 1, zone: Vec::new(), vehicles, limits: Default::default() }
     }
 
     fn park(x: f32, y: f32) -> Park {
