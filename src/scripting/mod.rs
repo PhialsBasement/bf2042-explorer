@@ -2,12 +2,12 @@
 //! Portal's, so that match scripts work there too.
 //!
 //! The engine is one blueprint. What it needs that a mode does not load is
-//! taken from the map's own Portal modes, without their rules of a round.
+//! taken from the Portal modes of one map, without their rules of a round.
 //! Vehicles, soldiers and players have parts that tell it about them, which
 //! only wake up in modes they know. Flags are put in a wrapper that does.
 mod flags;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rayon::prelude::*;
 
@@ -19,7 +19,7 @@ use crate::ebx_new::{Link, Row};
 use crate::ebx_write::Draft;
 use crate::stack::Writer;
 use crate::store::Store;
-use crate::new_map::REGISTRY;
+use crate::new_map::{FOLDER as SOURCE_LEVEL, LIKE as SOURCE_MAP, REGISTRY};
 use crate::{bytes, kinds, Error, Result};
 
 /// Portal's mode with the engine and what shows its messages.
@@ -40,7 +40,8 @@ const KEPT: [(&str, &[&str]); 6] = [
 /// All else in this file is for the screens that are left out too.
 const SCREENS: &str = "mica/gamemodes/modbuilder/ui/ui_modbuilder_ffa";
 const INTERFACE: &str = "InterfaceDescriptorData";
-/// The bundles of a map that have all of the engine.
+/// The bundles of a map that have all of the engine. It is the same on all
+/// maps, but some have none.
 const SOURCES: [&str; 6] = [
     "modbuilder", "modbuildercustom0", "modbuildercustom0_ffa_sl", "modbuildercustom0_tdm_sl", "modbuildercustom1", PORTAL_CONQUEST,
 ];
@@ -53,11 +54,11 @@ const SLEEPING: [&str; 3] = [
 ];
 const SWITCH: &str = "InclusionSettingEntityData";
 const PORTAL_MODE: &str = "ModBuilderCustom";
-const MODES: [&str; 3] = ["Conquest", "ConquestSmall", "Breakthrough"];
 
 /// What the names of bundles start with, and no file's.
 const PLATFORM: &str = "win32/";
 const SHARED: &str = "gameplay";
+const LAYER: &str = "LayerReferenceObjectData";
 const PLACES: &str = "SpatialPrefabReferenceObjectData";
 
 /// Where files have what this changes.
@@ -116,17 +117,20 @@ pub struct Engine {
     /// Each with the path of the file it belongs to.
     chunks: Vec<(String, Guid, Vec<u8>)>,
     objects: HashSet<(Guid, Guid)>,
+    /// Files of the mode that are other than the game's for it.
+    replaced: Vec<(String, Vec<u8>)>,
 }
 
 impl Engine {
-    /// `changed` is files of the engine that are to be other than the game's.
-    fn gather(store: &Store, table: &Toc, here: &Loaded, changed: &HashMap<String, Vec<u8>>) -> Result<Engine> {
-        let there = loaded(&store.archive, table, &SOURCES)?;
+    /// `changed` is files of the engine and the mode that are to be other than
+    /// the game's.
+    fn gather(store: &Store, here: &Loaded, changed: &HashMap<String, Vec<u8>>) -> Result<Engine> {
+        let there = loaded(&store.archive, &table(store, SOURCE_MAP)?, &SOURCES)?;
         let read = |key: &Key| match changed.get(&key.1).filter(|_| key.0.is_none()) {
             Some(data) => Ok(data.clone()),
             None => read(store, key),
         };
-        let mut out = Engine { files: Vec::new(), chunks: Vec::new(), objects: HashSet::new() };
+        let mut out = Engine { files: Vec::new(), chunks: Vec::new(), objects: HashSet::new(), replaced: Vec::new() };
         let mut known = HashSet::new();
         for key in needed(here, &there, &read)? {
             let data = read(&key)?;
@@ -142,6 +146,9 @@ impl Engine {
             }
             out.files.push((key.1, resource, data));
         }
+        let is_there = |name: &str| here.files.contains_key(&(None, name.to_owned()));
+        out.replaced = changed.iter().filter(|(name, _)| is_there(name)).map(|(name, data)| (name.clone(), data.clone())).collect();
+        out.replaced.sort();
         Ok(out)
     }
 
@@ -157,13 +164,14 @@ impl Engine {
                 None => output.new_ebx(bundle, path, data)?,
             }
         }
+        self.replaced.iter().try_for_each(|(path, data)| output.file(path, kinds::EBX, data))?;
         self.chunks.iter().try_for_each(|(owner, id, data)| output.new_chunk(bundle, owner, id, data))
     }
 
     /// Objects that the server shares with players are on a list of their
     /// bundle. Put the engine's on that of the mode, and return how many
-    /// there are. `level` is the folder of the map whose Portal modes it is from.
-    pub fn register(&self, store: &Store, level: &str, list: &mut Draft) -> Result<usize> {
+    /// there are.
+    pub fn register(&self, store: &Store, list: &mut Draft) -> Result<usize> {
         let rows = |file: &Draft| -> Result<Vec<(Guid, Guid)>> {
             let (start, count) = file.list(file.at(0)? + REGISTRY_ROWS_AT)?;
             Ok((0..count).filter_map(|row| file.imported(start + row * POINTER_SIZE)).collect())
@@ -171,7 +179,7 @@ impl Engine {
         let mut known: HashSet<(Guid, Guid)> = rows(list)?.into_iter().collect();
         let before = known.len();
         for source in SOURCES {
-            for object in rows(&open(store, &format!("{level}/{source}{REGISTRY}"))?)? {
+            for object in rows(&open(store, &format!("{SOURCE_LEVEL}/{source}{REGISTRY}"))?)? {
                 if self.objects.contains(&object) && known.insert(object) {
                     let row = list.grow(list.at(0)? + REGISTRY_ROWS_AT, 1, POINTER_SIZE)?;
                     list.import(row, object.0, object.1)?;
@@ -197,21 +205,21 @@ pub fn overlay(store: &Store, map: &str, modes: &[String], output: &Writer) -> R
 
 /// Give a mode of a new map the engine. `world` is the map's file with the
 /// mode's rules, which comes back with the engine in it. `like` is the map of
-/// the game's in the folder `level` that the new one is made from.
-pub fn for_new_map(store: &Store, level: &str, like: &str, mode: &str, world: &[u8]) -> Result<(Engine, Vec<u8>)> {
+/// the game's that the new one is made from.
+pub fn for_new_map(store: &Store, like: &str, mode: &str, world: &[u8]) -> Result<(Engine, Vec<u8>)> {
     let table = table(store, like)?;
     let here = loaded(&store.archive, &table, &[like, SHARED, mode])?;
     let mut changed = trimmed(store)?;
     let mut file = Draft::parse(world)?;
-    place(store, &mut file)?;
-    let flags = flags::wrap(store, &mut file)?;
+    let flags = flags::wrap(store, &Draft::parse(world)?, std::slice::from_mut(&mut file))?;
+    place(store, std::slice::from_mut(&mut file))?;
     let mut world = file.to_bytes();
-    if !flags.is_empty() {
-        let joined = flags::join(store, level, file, &flags)?;
-        changed.extend(joined.changed.map(|(name, data)| (name.to_owned(), data)));
+    if let Some(flags) = flags {
+        let joined = flags::join(store, file, &flags)?;
+        changed.extend(joined.changed);
         world = joined.world;
     }
-    Ok((Engine::gather(store, &table, &here, &changed)?, world))
+    Ok((Engine::gather(store, &here, &changed)?, world))
 }
 
 fn table(store: &Store, map: &str) -> Result<Toc> {
@@ -227,29 +235,44 @@ fn bundle_of(table: &Toc, map: &str, mode: &str) -> Result<String> {
     Ok(name.strip_prefix(PLATFORM).unwrap_or(&name).to_owned())
 }
 
+/// The files that a mode keeps what it places in.
+fn layers(store: &Store, world: &Draft) -> Result<Vec<String>> {
+    let is_layer = |object: &usize| world.kind(*object).is_some_and(|kind| kind.name == LAYER);
+    (0..world.len()).filter(is_layer).filter_map(|object| {
+        let (file, _) = world.imported(world.field(object, "Blueprint").ok()?)?;
+        Some(Ok(store.index.entries[store.by_guid(&file, kinds::EBX)?].path.clone()))
+    }).collect()
+}
+
 fn give(store: &Store, table: &Toc, output: &Writer, map: &str, bundle: &str) -> Result<Given> {
-    let (level, mode) = bundle.rsplit_once('/').ok_or_else(|| Error::new(format!("{bundle} is in no map")))?;
+    let (_, mode) = bundle.rsplit_once('/').ok_or_else(|| Error::new(format!("{bundle} is in no map")))?;
     let here = loaded(&store.archive, table, &[map, SHARED, mode])?;
 
     let mut changed = trimmed(store)?;
-    let layer_path = format!("{bundle}_global");
-    let mut layer = open(store, &layer_path)?;
-    place(store, &mut layer)?;
-    let flags = flags::wrap(store, &mut layer)?;
-    if !flags.is_empty() {
-        let joined = flags::join(store, level, open(store, bundle)?, &flags)?;
-        changed.extend(joined.changed.map(|(name, data)| (name.to_owned(), data)));
+    let world = open(store, bundle)?;
+    let paths = layers(store, &world)?;
+    let mut files = paths.iter().map(|path| open(store, path)).collect::<Result<Vec<_>>>()?;
+    let flags = flags::wrap(store, &world, &mut files)?;
+    place(store, &mut files)?;
+    if let Some(flags) = &flags {
+        let joined = flags::join(store, world, flags)?;
+        changed.extend(joined.changed);
         output.file(bundle, kinds::EBX, &joined.world)?;
     }
-    output.file(&layer_path, kinds::EBX, &layer.to_bytes())?;
+    for (path, file) in paths.iter().zip(&files) {
+        let data = file.to_bytes();
+        if data != read(store, &(None, path.clone()))? {
+            output.file(path, kinds::EBX, &data)?;
+        }
+    }
 
-    let engine = Engine::gather(store, table, &here, &changed)?;
+    let engine = Engine::gather(store, &here, &changed)?;
     engine.save(output, bundle)?;
     let list_path = format!("{bundle}{REGISTRY}");
     let mut list = open(store, &list_path)?;
-    let shared = engine.register(store, level, &mut list)?;
+    let shared = engine.register(store, &mut list)?;
     output.file(&list_path, kinds::EBX, &list.to_bytes())?;
-    Ok(Given { bundle: bundle.to_owned(), files: engine.files.len(), chunks: engine.chunks.len(), shared, flags: flags.len() })
+    Ok(Given { bundle: bundle.to_owned(), files: engine.files.len(), chunks: engine.chunks.len(), shared, flags: flags.map_or(0, |flags| flags.all.len()) })
 }
 
 /// What some of a map's bundles have, by the last part of their names.
@@ -370,11 +393,17 @@ fn needed(here: &Loaded, there: &Loaded, read: &(dyn Fn(&Key) -> Result<Vec<u8>>
     Ok(out)
 }
 
-/// Place the engine in a file of the mode, like another blueprint there.
-fn place(store: &Store, file: &mut Draft) -> Result<()> {
+/// Place the engine in the file of the mode that places the most, like another
+/// blueprint there.
+fn place(store: &Store, files: &mut [Draft]) -> Result<()> {
     let core = main_object(store, ROOT)?;
-    let is_like = |file: &Draft, object: usize| file.kind(object).is_some_and(|kind| kind.name == PLACES) && file.object_guid(object).is_some();
-    let like = (0..file.len()).find(|&object| is_like(file, object)).ok_or_else(|| Error::new("the mode's layer places nothing"))?;
+    let likes = |file: &Draft| -> Vec<usize> {
+        let is_like = |object: &usize| file.kind(*object).is_some_and(|kind| kind.name == PLACES) && file.object_guid(*object).is_some();
+        (0..file.len()).filter(is_like).collect()
+    };
+    let nothing = || Error::new("the mode places nothing");
+    let file = files.iter_mut().max_by_key(|file| likes(file).len()).ok_or_else(nothing)?;
+    let like = *likes(file).first().ok_or_else(nothing)?;
     let new = file.copy(like, OUR_OBJECT)?;
     let at = file.at(new)?;
     file.put(at + NUMBER_AT, &OUR_NUMBER.to_le_bytes())?;
@@ -384,18 +413,42 @@ fn place(store: &Store, file: &mut Draft) -> Result<()> {
     file.point(row, file.at(new)?)
 }
 
-/// What tells the engine about vehicles, soldiers and players, with these modes
+/// The modes of all maps but Portal's, as the game writes them, such as
+/// `ConquestSmall0`, and without the number. Each map has a file that picks among its own.
+fn all_modes(store: &Store) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for path in store.archive.tables() {
+        let table = Toc::open(&path)?;
+        let names: Vec<String> = table.bundles.iter().map(|row| row.name.to_lowercase()).collect();
+        let Some(picks) = names.iter().find_map(|name| name.strip_prefix(PLATFORM)?.strip_suffix("/gameplay")) else { continue };
+        let Ok(file) = read(store, &(None, format!("{picks}/gameplay"))) else { continue };
+        let own = format!("{PLATFORM}{picks}/");
+        for mode in names.iter().filter_map(|name| name.strip_prefix(&own)) {
+            if mode.starts_with(SOURCES[0]) || !mode.ends_with(|end: char| end.is_ascii_digit()) {
+                continue;
+            }
+            let found = file.windows(mode.len()).find(|text| text.eq_ignore_ascii_case(mode.as_bytes()) && text[0].is_ascii_uppercase());
+            let Some(name) = found.map(|text| String::from_utf8_lossy(text).into_owned()) else { continue };
+            out.insert(name.trim_end_matches(|end: char| end.is_ascii_digit()).to_owned());
+            out.insert(name);
+        }
+    }
+    Ok(out)
+}
+
+/// What tells the engine about vehicles, soldiers and players, with all modes
 /// on the lists of those that wake it up.
 pub fn woken(store: &Store) -> Result<Vec<(&'static str, Vec<u8>)>> {
+    let modes = all_modes(store)?;
     SLEEPING.into_iter().map(|name| {
         let mut file = open(store, name)?;
         let lists: Vec<usize> = (0..file.len()).filter(|&object| file.kind(object).is_some_and(|kind| kind.name == SWITCH)).collect();
         for object in lists {
             let rows = rows_of(&file, file.field(object, "Settings")?, POINTER_SIZE)?;
             let is_portal = rows.iter().any(|row| file.target(*row).is_some_and(|text| file.text(text).is_ok_and(|text| text == PORTAL_MODE)));
-            for mode in MODES.iter().filter(|_| is_portal) {
+            for mode in modes.iter().filter(|_| is_portal) {
                 let row = file.grow(file.field(object, "Settings")?, 1, POINTER_SIZE)?;
-                file.put_row(row, &Row { data: vec![0; POINTER_SIZE], links: vec![(0, Link::Text((*mode).to_owned()))] })?;
+                file.put_row(row, &Row { data: vec![0; POINTER_SIZE], links: vec![(0, Link::Text(mode.clone()))] })?;
             }
         }
         Ok((name, file.to_bytes()))

@@ -83,6 +83,63 @@ fn flags_of_a_stock_map_have_the_names_that_players_see() {
     assert_eq!(told(&read(target.path(), mode), &list), ["A1", "A2", "B1", "B2", "C1", "C2"]);
 }
 
+/// The ids on a file's interface: of its values, and of events in and out.
+fn ways(file: &Draft) -> [BTreeSet<u32>; 3] {
+    let at = file.at((0..file.len()).find(|&object| file.kind(object).unwrap().name == "InterfaceDescriptorData").unwrap()).unwrap();
+    [(FIELDS_AT, FIELD_SIZE, FIELD_ID_AT), (40, 4, 0), (48, 4, 0)].map(|(list, size, id)| {
+        let (start, count) = file.list(at + list).unwrap_or_default();
+        (0..count).map(|row| number(file, start + row * size + id)).collect()
+    })
+}
+
+/// How many wires lead to or from objects with `inner` as their blueprint. Each
+/// has to end at something that `inner` has.
+fn checked_wires(file: &Draft, blueprint: [u8; 16], inner: &Draft) -> usize {
+    let [values, events_in, events_out] = ways(inner);
+    let is_it = |object: &usize| file.field(*object, "Blueprint").ok().and_then(|at| file.imported(at)).is_some_and(|(id, _)| id == blueprint);
+    let places: Vec<usize> = (0..file.len()).filter(is_it).map(|object| file.at(object).unwrap()).collect();
+    let mut count = 0;
+    for (list, known_in, known_out) in [(40, &values, &values), (64, &events_in, &events_out)] {
+        let (start, rows) = file.list(file.at(0).unwrap() + list).unwrap_or_default();
+        for row in (0..rows).map(|row| start + row * WIRE_SIZE) {
+            for (end, id_at, known) in [(8, 20, known_in), (0, 24, known_out)] {
+                if file.target(row + end).is_some_and(|to| places.contains(&to)) {
+                    let id = number(file, row + id_at);
+                    assert!(known.contains(&id), "a wire ends at {id:08x}, which is not there");
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Flags of every mode are made around the same one, so none of this is about
+/// a mode by name.
+#[test]
+fn flags_of_any_mode_are_joined_to_the_engine() {
+    let Some(store) = store() else { return };
+    let stock = |path: &str| Draft::parse(&store.read(&store.index.entries[store.find(path, kinds::EBX).unwrap()]).unwrap()).unwrap();
+    for (mode, flag) in [("conquestsmall0", "gamemodes/conquest/level/gmo_conquest_objective_capture"), ("breakthrough0", "gamemodes/breakthrough/level/gmo_breakthrough_objective_capture")] {
+        let target = tempfile::tempdir().unwrap();
+        let given = scripting::overlay(store, "MP_Orbital", &[mode.to_owned()], &Writer::at(target.path())).unwrap();
+        let bundle = format!("game/levels/mp/mp_orbital/{mode}");
+        let wrapper = read(target.path(), &format!("add/{bundle}.bundle/{WRAPPER}"));
+        let changed = target.path().join(format!("{flag}.ebx")).exists();
+        let flag = if changed { read(target.path(), flag) } else { stock(flag) };
+        let inside = checked_wires(&wrapper, flag.guid(), &flag);
+        let [_, events_in, _] = ways(&flag);
+        let names = told(&read(target.path(), &bundle), &read(target.path(), &format!("add/{bundle}.bundle/{NAMES}")));
+        eprintln!("{mode}: {inside} wires to the flag inside, {} events into it, flags {names:?}", events_in.len());
+        assert!(inside > 0 && given[0].flags > 0);
+        assert_eq!(names.len(), given[0].flags);
+        // such as its owner, which scripts set
+        for event in [0xe5a9_af1b, 0x7993_980e, 0x0db4_b330, 0xe2ce_bc2a, 0xe2ce_bc29] {
+            assert!(events_in.contains(&event), "{mode}: {event:08x} does not get to its flags");
+        }
+    }
+}
+
 #[test]
 fn the_same_mod_is_made_every_time() {
     let Some(store) = store() else { return };
@@ -132,6 +189,23 @@ fn a_new_map_gets_the_engine_only_when_its_plan_says_so() {
         for object in 1..list.len() {
             let hash = text(&list, object, "Name").bytes().fold(5381u32, |hash, byte| hash.wrapping_mul(33) ^ byte as u32);
             assert_eq!(number(&list, list.field(object, "NameHash").unwrap()), hash, "as the game's own names have it");
+        }
+    }
+}
+
+#[test]
+fn vehicles_and_soldiers_tell_the_engine_in_all_modes() {
+    let Some(store) = store() else { return };
+    for (path, data) in scripting::woken(store).unwrap() {
+        let file = Draft::parse(&data).unwrap();
+        let gates = (0..file.len()).filter(|&object| file.kind(object).unwrap().name == "InclusionSettingEntityData");
+        let lists: Vec<BTreeSet<String>> = gates.map(|object| {
+            let (start, count) = file.list(file.field(object, "Settings").unwrap()).unwrap();
+            (0..count).map(|row| file.text(file.target(start + row * 8).unwrap()).unwrap()).collect()
+        }).collect();
+        eprintln!("{path}: {lists:?}");
+        for mode in ["ConquestSmall0", "Conquest0", "Breakthrough0", "Rush0", "Conquest", "Breakthrough"] {
+            assert!(lists.iter().any(|list| list.contains(mode)), "{path} sleeps in {mode}");
         }
     }
 }

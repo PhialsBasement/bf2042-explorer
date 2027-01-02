@@ -54,8 +54,8 @@ pub use teams::{add_to_menu, faction_number};
 /// The stock map that the compiled tables are read from: the game's shaders,
 /// animations and materials, which every map has a copy of. New maps have a
 /// name of the same length.
-const LIKE: &str = "mp_ridge";
-const FOLDER: &str = "season01/game/levels/mp_ridge";
+pub(crate) const LIKE: &str = "mp_ridge";
+pub(crate) const FOLDER: &str = "season01/game/levels/mp_ridge";
 const POINTER_SIZE: usize = 8;
 /// How many soldiers can appear around a flag at once.
 const SPAWNS_AT_FLAG: usize = 24;
@@ -292,7 +292,7 @@ pub fn make(store: &Store, plan: &Plan, folder: &Path, output: &Writer) -> Resul
 /// Put the engine of match scripts in the world with the mode's rules.
 fn add_engine(store: &Store, mode: Mode, own: &mut Worlds) -> Result<Engine> {
     let world = own.all.iter_mut().find(|world| world.name == mode.file()).ok_or_else(|| Error::new("the map has no mode"))?;
-    let (engine, file) = scripting::for_new_map(store, FOLDER, LIKE, mode.file(), &world.file)?;
+    let (engine, file) = scripting::for_new_map(store, LIKE, mode.file(), &world.file)?;
     world.file = file;
     Ok(engine)
 }
@@ -302,7 +302,7 @@ fn share_engine(store: &Store, engine: &Engine, mode: &str, lists: &mut [(String
     let path = format!("{mode}{REGISTRY}");
     let (_, list) = lists.iter_mut().find(|(name, _)| *name == path).ok_or_else(|| Error::new("the mode shares nothing"))?;
     let mut file = Draft::parse(list)?;
-    engine.register(store, FOLDER, &mut file)?;
+    engine.register(store, &mut file)?;
     *list = file.to_bytes();
     Ok(())
 }
