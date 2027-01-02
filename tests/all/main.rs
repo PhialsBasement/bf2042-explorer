@@ -19,6 +19,7 @@ mod overlay;
 mod physics;
 mod push;
 mod scenery;
+mod scripting;
 mod briefing;
 mod soldiers;
 mod vehicles;

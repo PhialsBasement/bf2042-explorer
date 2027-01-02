@@ -24,7 +24,7 @@ const UPDATES: &str = "updatepassgraph";
 /// Only the level has scenery.
 pub const COLLISION: &str = "/staticmodelgroup.physics";
 /// What the server and the players' games keep the same.
-const REGISTRY: &str = "_networkregistry_win32";
+pub const REGISTRY: &str = "_networkregistry_win32";
 const UNLOCKS: &str = "_unlocks_win32";
 const MATERIALS: &str = "/meshvariationdb_win32";
 const SHADERS: &str = "_win32_shaderstate";

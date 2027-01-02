@@ -78,5 +78,10 @@ pub fn replace(data: &mut [u8], old: &[u8], new: &[u8]) -> usize {
 
 /// The hash the game knows an asset's name by.
 pub fn name_hash(name: &str) -> u32 {
-    name.to_lowercase().bytes().fold(5381, |hash: u32, b| hash.wrapping_mul(33) ^ b as u32)
+    exact_hash(&name.to_lowercase())
+}
+
+/// The hash of a name in which small and capital letters are not the same.
+pub fn exact_hash(name: &str) -> u32 {
+    name.bytes().fold(5381, |hash: u32, b| hash.wrapping_mul(33) ^ b as u32)
 }

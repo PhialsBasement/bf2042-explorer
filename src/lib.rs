@@ -35,6 +35,7 @@ pub mod overlay;
 pub mod physics;
 pub mod pictures;
 pub mod scenery;
+pub mod scripting;
 pub mod skeleton;
 pub mod solid_faces;
 pub mod sound;

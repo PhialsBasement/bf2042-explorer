@@ -39,12 +39,16 @@ use crate::archive::Guid;
 use crate::boxes::Bounds;
 use crate::ebx_write::Draft;
 use crate::model::Model;
+use crate::scripting::{self, Engine};
 use crate::scenery::{File, Level, Look, NewObject, Place, Source, Surface};
 use crate::stack::Writer;
 use crate::store::Store;
 use crate::{kinds, navmesh, Error, Result};
 use depths::{Depths, Face};
+use level::Worlds;
 use plan::{Mode, Object, Plan, Shape};
+pub(crate) use carry::REGISTRY;
+pub(crate) use front::{flag_of, sector_of};
 pub use teams::{add_to_menu, faction_number};
 
 /// The stock map that the compiled tables are read from: the game's shaders,
@@ -107,7 +111,7 @@ impl<'a> Files<'a> {
 
 /// An id that is always the same for a name, so that a map that is made twice
 /// has the same files.
-fn id_of(name: &str) -> Guid {
+pub(crate) fn id_of(name: &str) -> Guid {
     let sum = Sha1::digest(name);
     std::array::from_fn(|i| sum[i])
 }
@@ -206,18 +210,26 @@ pub fn make(store: &Store, plan: &Plan, folder: &Path, output: &Writer) -> Resul
     if !paths.mesh.is_empty() {
         own.set_paths(paths.ids, &paths.layers)?;
     }
+    let engine = plan.scripts.then(|| add_engine(store, plan.mode, &mut own)).transpose()?;
     let new_files = objects.iter().flat_map(|(object, _)| object.data()).chain(sky.files.iter().filter_map(File::data)).chain(city.data()).chain(team_files().filter_map(File::data));
-    let new_files = new_files.chain(push.iter().flat_map(|push| &push.files).filter_map(File::data));
+    let new_files = new_files.chain(push.iter().flat_map(|push| &push.files).filter_map(File::data)).chain(engine.iter().flat_map(Engine::data));
     let (mut wanted, left_out) = carry::wanted(&files, plan.mode, own.files().chain(new_files), rules)?;
     if objects.is_empty() {
         wanted.files.retain(|(_, name)| *name != format!("{bundle}{}", carry::COLLISION));
     }
     carry::trim_materials(scenery.materials(), &left_out)?;
-    let lists = carry::lists(&files, plan.mode, &own, &left_out)?;
+    let mut lists = carry::lists(&files, plan.mode, &own, &left_out)?;
 
     sky.files.iter().try_for_each(|file| file.save(output, &bundle))?;
     let mode = format!("{FOLDER}/{}", plan.mode.file());
     push.iter().flat_map(|push| &push.files).try_for_each(|file| file.save(output, &mode))?;
+    if let Some(engine) = &engine {
+        share_engine(store, engine, &mode, &mut lists)?;
+        engine.save(output, &mode)?;
+        for (path, data) in scripting::woken(store)? {
+            output.file(path, kinds::EBX, &data)?;
+        }
+    }
     if let Some(teams) = &teams {
         teams.level_files.iter().try_for_each(|file| file.save(output, &bundle))?;
         teams.soldiers.iter().try_for_each(|soldier| soldier.save(output))?;
@@ -275,6 +287,24 @@ pub fn make(store: &Store, plan: &Plan, folder: &Path, output: &Writer) -> Resul
         spawns: plan.bases.iter().map(|base| base.spawns).sum(),
         ways: paths.ways,
     })
+}
+
+/// Put the engine of match scripts in the world with the mode's rules.
+fn add_engine(store: &Store, mode: Mode, own: &mut Worlds) -> Result<Engine> {
+    let world = own.all.iter_mut().find(|world| world.name == mode.file()).ok_or_else(|| Error::new("the map has no mode"))?;
+    let (engine, file) = scripting::for_new_map(store, FOLDER, LIKE, mode.file(), &world.file)?;
+    world.file = file;
+    Ok(engine)
+}
+
+/// Put what the engine shares with players on the mode's list of that.
+fn share_engine(store: &Store, engine: &Engine, mode: &str, lists: &mut [(String, Vec<u8>)]) -> Result<()> {
+    let path = format!("{mode}{REGISTRY}");
+    let (_, list) = lists.iter_mut().find(|(name, _)| *name == path).ok_or_else(|| Error::new("the mode shares nothing"))?;
+    let mut file = Draft::parse(list)?;
+    engine.register(store, FOLDER, &mut file)?;
+    *list = file.to_bytes();
+    Ok(())
 }
 
 /// The files of the meshes that bots find their way on.

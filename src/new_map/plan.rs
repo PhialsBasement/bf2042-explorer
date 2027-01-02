@@ -57,6 +57,10 @@ pub struct Plan {
     /// of sectors and bases with its heights. Nothing may be below 0 then.
     #[serde(default)]
     pub terrain: bool,
+    /// Whether match scripts can run on it. It makes the map larger by all of
+    /// Portal's engine.
+    #[serde(default)]
+    pub scripts: bool,
     /// What the menu shows of it. Without this it is what its stock map has.
     #[serde(default)]
     pub menu: Option<Menu>,

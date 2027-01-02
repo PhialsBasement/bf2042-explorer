@@ -97,6 +97,19 @@ the size of the texture it replaces, and works for BC3 and BC7 textures with one
 Limits: bounded to what is installed, so voice clips of other languages are
 missing. Animations, physics, shaders, fonts and SVG images show as bytes.
 
+## Match scripts on the game's own maps
+
+Outside of Portal the game's maps do not have the engine that match scripts run
+on. This makes a mod that gives it to modes of one of them:
+
+```sh
+cargo run --release --bin bf2042-scripting -- mp_orbital conquest0 conquestsmall0
+cargo run --release --bin bf2042-overlays
+```
+
+The server and everyone who plays need the mod. A map of your own does without
+it: set `scripts` in its plan.
+
 ## Making a map
 
 ![A soldier in a wingsuit gliding over the bay of a city by the sea, on a map made from a plan](docs/own-map.jpg)
@@ -124,6 +137,9 @@ again. Everyone who plays the map needs the mod.
 - An object's `shape` is a `box` (width, height and depth in metres) or a
   `model`, a `.glb` file beside the plan that `height` can scale. `picture` is
   a PNG for its surface.
+- `scripts` set to `true` lets match scripts run on the map. It brings Portal's
+  engine along, which makes the map larger. Scripts know its flags by the
+  letter of their sector and their number in it, from `A1` to `J5`.
 - `places` says where it stands, and `turn` how many degrees it is turned.
 - `menu` has the `place` of the map in words and its pictures as PNG files: a
   `pin` on the world (128 by 96), a `small` and a `large` one (312 by 144 and

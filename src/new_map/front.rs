@@ -52,6 +52,16 @@ pub fn flag_wire(flag: usize) -> Vec<u8> {
     [[0; 2 * POINTER_SIZE].as_slice(), &WIRE_FLAGS, &FLAG_PLACES[flag], &FROM_FLAG, &[0; 4]].concat()
 }
 
+/// Which of the rules' sectors the input of a wire is for, from 0.
+pub fn sector_of(input: u32) -> Option<usize> {
+    SECTOR_PLACES.iter().position(|id| *id == input.to_le_bytes())
+}
+
+/// Which of a sector's flags the input of a wire is for, from 0.
+pub fn flag_of(input: u32) -> Option<usize> {
+    FLAG_PLACES.iter().position(|id| *id == input.to_le_bytes())
+}
+
 /// The corners of a shape, and how tall it is. 0 is as tall as the world.
 pub struct Outline {
     pub corners: Vec<Vec3>,
