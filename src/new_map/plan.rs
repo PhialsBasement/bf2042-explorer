@@ -10,6 +10,8 @@ use crate::{Error, Result};
 /// As many as the rules have places for.
 const SECTORS_LIMIT: usize = 10;
 const FLAGS_LIMIT: usize = 5;
+/// The game counts vehicles for the sectors A to G.
+const PUSH_LIMIT: usize = 7;
 /// Of a flag, in metres.
 const MIN_RADIUS: f32 = 5.0;
 const MAX_RADIUS: f32 = 100.0;
@@ -118,6 +120,16 @@ pub enum Mode {
     #[default]
     ConquestSmall0,
     Conquest0,
+    /// The second faction attacks, as on the stock map. Sectors
+    /// are fought for in order, and each has two bases of its
+    /// own in the plan's list: the attackers', then the other.
+    Breakthrough0,
+}
+
+impl Mode {
+    pub fn is_breakthrough(self) -> bool {
+        self == Mode::Breakthrough0
+    }
 }
 
 #[derive(Deserialize)]
@@ -264,6 +276,26 @@ pub struct Limits {
     pub light: Option<u32>,
     /// Aircraft that carry a squad.
     pub air_transport: Option<u32>,
+    /// The rest are for Breakthrough alone: armoured cars,
+    pub light_armor: Option<u32>,
+    /// tanks,
+    pub heavy_armor: Option<u32>,
+    /// the IFVs and others that carry a squad,
+    pub heavy_transport: Option<u32>,
+    /// attack helicopters, jets, and robots.
+    pub air_combat: Option<u32>,
+    pub jets: Option<u32>,
+    pub utility: Option<u32>,
+}
+
+impl Limits {
+    fn conquest(&self) -> [Option<u32>; 2] {
+        [self.light, self.air_transport]
+    }
+
+    fn breakthrough(&self) -> [Option<u32>; 6] {
+        [self.light_armor, self.heavy_armor, self.heavy_transport, self.air_combat, self.jets, self.utility]
+    }
 }
 
 /// Where vehicles of each sort appear. Those without a place all
@@ -303,6 +335,9 @@ pub struct Sector {
     /// The corners of its zone, as x and z.
     pub zone: Vec<[f32; 2]>,
     pub flags: Vec<Flag>,
+    /// What players see it called. In Breakthrough alone.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -375,9 +410,11 @@ impl Plan {
         if self.title.trim().is_empty() || self.title.contains('\n') {
             return Err(Error::new("the title has to be one line"));
         }
-        if self.bases.len() != TEAMS {
-            return Err(Error::new(format!("a map needs {TEAMS} bases, and this has {}", self.bases.len())));
+        let rounds = if self.mode.is_breakthrough() { self.sectors.len().max(1) } else { 1 };
+        if self.bases.len() != TEAMS * rounds {
+            return Err(Error::new(format!("this map needs {} bases, and has {}", TEAMS * rounds, self.bases.len())));
         }
+        self.check_push()?;
         if self.bases.iter().any(|base| base.spawns == 0 || base.spawns > SPAWN_LIMIT) {
             return Err(Error::new(format!("a base has from 1 to {SPAWN_LIMIT} spawns")));
         }
@@ -387,7 +424,7 @@ impl Plan {
             if let Some(park) = parks.iter().find(is_wrong) {
                 return Err(Error::new(format!("no vehicle can be at {:?}", park.at)));
             }
-            if let Some(limit) = [base.limits.light, base.limits.air_transport].into_iter().flatten().find(|limit| *limit > VEHICLES_LIMIT) {
+            if let Some(limit) = base.limits.conquest().into_iter().chain(base.limits.breakthrough()).flatten().find(|limit| *limit > VEHICLES_LIMIT) {
                 return Err(Error::new(format!("a team has at most {VEHICLES_LIMIT} vehicles of a class, and this has {limit}")));
             }
             if parks.len() > PARKS_LIMIT {
@@ -450,6 +487,33 @@ impl Plan {
             return Err(Error::new("an angle is no number"));
         }
         self.check_areas(&is_plain)
+    }
+
+    /// What only one of the modes can have.
+    fn check_push(&self) -> Result<()> {
+        if !self.mode.is_breakthrough() {
+            if self.bases.iter().any(|base| base.limits.breakthrough().iter().any(Option::is_some)) {
+                return Err(Error::new("only Breakthrough has limits for these vehicles"));
+            }
+            return match self.sectors.iter().find_map(|sector| sector.name.as_ref()) {
+                Some(name) => Err(Error::new(format!("only sectors of Breakthrough have names, such as {name:?}"))),
+                None => Ok(()),
+            };
+        }
+        if self.sectors.is_empty() || self.sectors.len() > PUSH_LIMIT {
+            return Err(Error::new(format!("Breakthrough has 1 to {PUSH_LIMIT} sectors, and this has {}", self.sectors.len())));
+        }
+        if self.factions.is_none() {
+            return Err(Error::new("Breakthrough needs factions of its own"));
+        }
+        let last = self.bases.len() - 1;
+        if self.bases.iter().enumerate().any(|(number, base)| base.zone.is_empty() == [0, last].contains(&number)) {
+            return Err(Error::new("in Breakthrough the first and the last base have a zone, and no other"));
+        }
+        if self.sectors.iter().filter_map(|sector| sector.name.as_ref()).any(|name| name.trim().is_empty() || name.contains('\n')) {
+            return Err(Error::new("a sector's name has to be one line"));
+        }
+        Ok(())
     }
 
     fn check_sectors(&self) -> Result<()> {

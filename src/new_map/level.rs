@@ -1,13 +1,14 @@
 //! The map's own files: its three worlds, one inside the other, as the game's
 //! maps have them. The level has the scenery and the sky, the gameplay picks
 //! the mode, and the mode has the rules and the bases.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use glam::Vec3;
 
 use super::plan::{Base, Plan};
 use super::front::{self, Front, Outline};
 use super::looks::Minimap;
+use super::push::{self, Like, Push};
 use super::teams::Teams;
 use super::vehicles::Spot;
 use super::{sea, terrain};
@@ -22,9 +23,11 @@ use crate::{Error, Result};
 /// The name of the world that picks the mode.
 pub const GAMEPLAY: &str = "gameplay";
 const BASE: &str = "gmo_hq";
-const RULES: &str = "gm_conquest";
-/// What the rules are made of, by the names of the files that have them.
-const RULE_FILES: [&str; 3] = [RULES, "teams_team1vsteam2", BASE];
+/// The files that the rules are made of, the rules first.
+/// In Breakthrough each sector makes its own bases.
+const CONQUEST_FILES: [&str; 3] = ["gm_conquest", "teams_team1vsteam2", BASE];
+const BREAKTHROUGH_FILES: [&str; 2] = ["gm_breakthrough", "teams_team1vsteam2_mirrored"];
+const RULES: [&str; 2] = [CONQUEST_FILES[0], BREAKTHROUGH_FILES[0]];
 /// What a level has for all modes, in the same way.
 const LEVEL_FILES: [&str; 2] = ["gmc_gamemode_listener", "micasetuplogic"];
 /// What a level has of its own for bots and for light that is not baked.
@@ -72,7 +75,9 @@ const WORLDS: &str = "Season01/Game/Levels/MP_Ridge";
 /// Where a file lists its wires, and the size of one.
 const WIRES_AT: usize = 40;
 const WIRE_SIZE: usize = 32;
-const WIRES: [(usize, usize); 3] = [(WIRES_AT, WIRE_SIZE), (LINKS_AT, LINK_SIZE), (64, 32)];
+const WIRE_TO_AT: usize = 20;
+const EVENTS_AT: usize = 64;
+const WIRES: [(usize, usize); 3] = [(WIRES_AT, WIRE_SIZE), (LINKS_AT, LINK_SIZE), (EVENTS_AT, WIRE_SIZE)];
 const NAME_AT: usize = 24;
 const INTERFACE_AT: usize = 32;
 const LINKS_AT: usize = 48;
@@ -96,6 +101,7 @@ const VIEW: &str = "WorldLocatorEntityData";
 /// The fields of a mode's interface that say where the cameras of the round's
 /// scenes are, by their ids.
 const SCENE_CAMERAS: [[u8; 4]; 4] = [[0xc6, 0xbd, 0xb9, 0xe9], [0xc7, 0xbd, 0xb9, 0xe9], [0xc8, 0xbd, 0xb9, 0xe9], [0xc9, 0xbd, 0xb9, 0xe9]];
+const PUSH_CAMERAS: [[u8; 4]; 4] = [[0xd0, 0x43, 0x91, 0xf7], [0xd4, 0x43, 0x91, 0xf7], [0xd6, 0x43, 0x91, 0xf7], [0xd7, 0x43, 0x91, 0xf7]];
 const FIELDS_AT: usize = 24;
 const FIELD_SIZE: usize = 56;
 const FIELD_VALUE_AT: usize = 24;
@@ -107,8 +113,11 @@ const WHOLE: [u8; 8] = [0xe7, 0x01, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff];
 /// have, by their ids: `VehicleLimit_Team1_Light` and so on.
 const LIGHT_LIMITS: [u32; 2] = [0xbe8b_e3ba, 0xe5c0_51f9];
 const AIR_LIMITS: [u32; 2] = [0x5cc3_eb82, 0x3217_b6c1];
-/// As the game's maps have them on these wires.
-const WIRE_FLAGS: [u8; 4] = [0x13, 0, 0, 0];
+/// Settings that are plain numbers have ids from here on,
+/// by their value. No map of the game's has any of these.
+const NUMBERS: u32 = 0x5650_0000;
+/// Where a text has the id of its words.
+const WORDS_AT: usize = 48;
 /// How far the deploy screen is seen from, for each metre to the map's corner.
 /// The game's maps have about this too.
 const VIEW_DISTANCE: f32 = 1.2;
@@ -278,7 +287,8 @@ pub fn write(files: &Files, plan: &Plan, reach: Bounds, scenery: &Draft, sky: (G
         let is_base = |object: &usize| files.placed(layer, *object) == Some(BASE);
         // some modes give a team several bases in its layer
         let first_base = (1..layer.len()).find(is_base);
-        let own = placing(files, layer, &RULE_FILES).into_iter().filter(|(_, object)| !is_base(object) || Some(*object) == first_base);
+        let names: &[&str] = if plan.mode.is_breakthrough() { &BREAKTHROUGH_FILES } else { &CONQUEST_FILES };
+        let own = placing(files, layer, names).into_iter().filter(|(_, object)| !is_base(object) || Some(*object) == first_base);
         placed.extend(own.chain((1..layer.len()).filter(|&object| is_a(layer, object, SETTING)).map(|object| (layer, object))));
     }
     placed.push(linked(&rules, &layers, HAS_VIEW, VIEW)?);
@@ -286,7 +296,8 @@ pub fn write(files: &Files, plan: &Plan, reach: Bounds, scenery: &Draft, sky: (G
     if spawn.is_none() {
         return Err(Error::new("the rules have no spawn points"));
     }
-    let replaced: Vec<_> = teams.iter().map(|teams| (teams.teams.0, Some(teams.teams.1))).collect();
+    let limits = front.and_then(|front| front.push.as_ref()).map(|push| push.replaced);
+    let replaced: Vec<_> = teams.iter().map(|teams| teams.teams).chain(limits).map(|(old, new)| (old, Some(new))).collect();
     Draw { name: mode.to_owned(), main: &rules, placed, links: Vec::new(), for_all: Vec::new(), front, spawn, bases: &plan.bases, spots, reach }.write(files, plan, &replaced, &mut out)?;
     if let Some(teams) = teams {
         out.moved.extend(teams.moved.iter().copied());
@@ -315,10 +326,14 @@ fn light_grid(files: &Files) -> Result<Draft> {
 }
 
 impl Draw<'_> {
+    fn push(&self) -> Option<&Push> {
+        self.front.and_then(|front| front.push.as_ref())
+    }
+
     fn write(self, files: &Files, plan: &Plan, replaced: &[((Guid, Guid), Option<(Guid, Guid)>)], out: &mut Worlds) -> Result<()> {
         let main = self.main;
-        let bases: Vec<usize> = (0..self.placed.len()).filter(|&i| files.placed(self.placed[i].0, self.placed[i].1) == Some(BASE)).map(|i| i + 1).collect();
-        if bases.len() != self.bases.len() {
+        let mut bases: Vec<usize> = (0..self.placed.len()).filter(|&i| files.placed(self.placed[i].0, self.placed[i].1) == Some(BASE)).map(|i| i + 1).collect();
+        if self.push().is_none() && bases.len() != self.bases.len() {
             return Err(Error::new(format!("{} has {} bases, and the plan {}", self.name, bases.len(), self.bases.len())));
         }
         let interface = find(main, INTERFACE)?;
@@ -328,6 +343,9 @@ impl Draw<'_> {
         let spawns = self.bases.iter().map(|base| base.spawns).sum::<usize>() + self.spots.iter().map(Vec::len).sum::<usize>();
         let front = self.front.zip(self.spawn).map_or(Vec::new(), |(front, spawn)| front.sources(spawn));
         let first_front = first_spawn + spawns;
+        if self.push().is_some() {
+            bases = (first_front..first_front + self.bases.len()).collect();
+        }
         let count = taken + spawns + front.len();
         let sources = all.into_iter().chain(self.spawn.into_iter().cycle().take(spawns)).chain(front);
         let ids = ordered_ids((0..count).map(|i| format!("{}/{}/object {i}", plan.name, self.name)));
@@ -349,27 +367,50 @@ impl Draw<'_> {
 
         let mut links = self.spawn_points(&mut file, &bases, first_spawn);
         let mut wires = Vec::new();
-        let mut listed = Vec::new();
+        let (mut events, mut listed) = (Vec::new(), Vec::new());
+        // the mode's own settings, by their ids
+        let mut numbers: BTreeMap<u32, u32> = BTreeMap::new();
+        let rules = || {
+            let rules = self.placed.iter().position(|(file, object)| files.placed(file, *object).is_some_and(|name| RULES.contains(&name)));
+            Ok::<_, Error>(rules.ok_or_else(|| Error::new("the mode has no rules"))? + 1)
+        };
+        let settings_at = self.placed.len() + self.for_all.len() + 1;
         if let Some(front) = self.front {
-            let rules = self.placed.iter().position(|(file, object)| files.placed(file, *object) == Some(RULES)).ok_or_else(|| Error::new("the sectors have no rules"))? + 1;
-            let settings = settings_of(main, interface, &front.stock_flag)?;
+            let rules = rules()?;
             let mut line = Line { front, file: &mut file, next: first_front, links: &mut links, wires: &mut wires, listed: &mut listed };
-            line.place(&bases, rules, self.placed.len() + self.for_all.len() + 1, &settings)?;
+            let mut said = Vec::new();
+            let settings = if let Some(push) = &front.push {
+                let of = |stock: &(Guid, Guid)| all_settings_of(main, &assembly, stock);
+                let of_bases = [of(&push.bases[0].stock)?, of(&push.bases[1].stock)?];
+                let made = line.start_push(push, self.bases, rules, settings_at, &of_bases, &mut numbers)?;
+                events.push(made.event[0].clone());
+                events.push(made.event[1].clone());
+                said = made.texts;
+                of(&front.stock_flag)?
+            } else {
+                settings_of(main, interface, &front.stock_flag)?.into_iter().map(|wire| (settings_at, wire)).collect()
+            };
+            let sectors = line.place(&bases, rules, &settings)?;
+            if front.push.is_some() {
+                line.join(&sectors, &bases, settings_at, &said);
+                numbers.insert(NUMBERS + push::TICKETS_GAINED, push::TICKETS_GAINED);
+            }
             let id = |number: &usize| picks[number - 1].guid.map(|id| (main.guid(), id));
-            out.front.extend(listed.iter().filter_map(id));
+            let is_networked = |number: &&usize| !said.iter().any(|(text, _)| text == *number) && !is_limits(files, picks[**number - 1].from, picks[**number - 1].object);
+            out.front.extend(listed.iter().filter(is_networked).filter_map(id));
         }
-        let limits = vehicle_limits(self.bases);
-        if !limits.is_empty() {
-            let rules = self.placed.iter().position(|(file, object)| files.placed(file, *object) == Some(RULES)).ok_or_else(|| Error::new("the vehicles have no rules"))? + 1;
-            let number = self.placed.len() + self.for_all.len() + 1;
+        if self.push().is_none() {
+            for (input, limit) in vehicle_limits(self.bases) {
+                numbers.insert(input, limit);
+                wires.push(wire_row(settings_at, rules()?, wire(push::WIRE, input, input)));
+            }
+        }
+        if !numbers.is_empty() {
             let fields = main.at(interface)? + FIELDS_AT;
             let Some(Link::Rows(list, mut rows)) = assembly.link_at(main, fields)? else { return Err(Error::new("the mode has no settings")) };
             let like = constant(main, fields, &rows)?;
-            for (input, limit) in limits {
-                rows.push(constant_row(&like, input, limit));
-                wires.push(wire_row(number, rules, limit_wire(input)));
-            }
-            file.link(number, FIELDS_AT, Link::Rows(list, rows));
+            rows.extend(numbers.iter().map(|(id, value)| constant_row(&like, *id, *value)));
+            file.link(settings_at, FIELDS_AT, Link::Rows(list, rows));
         }
         // the world itself is the first object of its file
         links.extend(self.links.iter().map(|link| linked_row(link.from + 1, link.to + 1, &link.kind)));
@@ -384,6 +425,9 @@ impl Draw<'_> {
             }
             if field == WIRES_AT {
                 rows.append(&mut wires);
+            }
+            if field == EVENTS_AT {
+                rows.append(&mut events);
             }
             file.link(0, field, Link::Rows(described(main, at + field)?, rows));
             written.push(field);
@@ -434,7 +478,7 @@ impl Draw<'_> {
         let camera = file.read(view, TRANSFORM_SIZE)?.to_vec();
         let interface = find(file, INTERFACE)?;
         let (start, count) = file.list(file.at(interface)? + FIELDS_AT)?;
-        for id in SCENE_CAMERAS {
+        for id in if self.push().is_some() { PUSH_CAMERAS } else { SCENE_CAMERAS } {
             let row = (0..count).map(|row| start + FIELD_SIZE * row).find(|row| file.read(row + FIELD_ID_AT, id.len()).is_ok_and(|known| known == id));
             let value = row.and_then(|row| file.target(row + FIELD_VALUE_AT)).ok_or_else(|| Error::new("the mode has no such camera"))?;
             file.put(value, &camera)?;
@@ -490,9 +534,34 @@ fn constant_row(like: &Row, id: u32, value: u32) -> Row {
     row
 }
 
-/// From a setting to the input of the rules with the same id.
-fn limit_wire(input: u32) -> Vec<u8> {
-    [[0; 2 * POINTER_SIZE].as_slice(), &WIRE_FLAGS, &input.to_le_bytes(), &input.to_le_bytes(), &[0; 4]].concat()
+/// What a wire or an event says behind its two ends.
+fn wire(flags: u32, to: u32, from: u32) -> Vec<u8> {
+    [[0; 2 * POINTER_SIZE].as_slice(), &flags.to_le_bytes(), &to.to_le_bytes(), &from.to_le_bytes(), &[0; 4]].concat()
+}
+
+/// All that the stock map's settings say to an object: what
+/// they come from in the new file, and the wire's end. What
+/// turns it on is left out.
+fn all_settings_of(main: &Draft, assembly: &Assembly, object: &(Guid, Guid)) -> Result<Vec<(usize, Vec<u8>)>> {
+    let (start, count) = main.list(main.at(0)? + WIRES_AT)?;
+    let to_it = (0..count).map(|row| start + WIRE_SIZE * row).filter(|&at| main.imported(at + POINTER_SIZE) == Some(*object));
+    let mut out = Vec::new();
+    for at in to_it {
+        let Some(from) = assembly.end(main, at) else { continue };
+        let mut wire = main.read(at, WIRE_SIZE)?.to_vec();
+        if wire[WIRE_TO_AT..][..4] == push::IS_ON.to_le_bytes() {
+            continue;
+        }
+        wire[..2 * POINTER_SIZE].fill(0);
+        out.push((from, wire));
+    }
+    Ok(out)
+}
+
+/// Whether an object places the game's vehicle limits. They
+/// are not networked.
+fn is_limits(files: &Files, file: &Draft, object: usize) -> bool {
+    files.placed(file, object).is_some_and(|name| name.contains("vehiclelimit"))
 }
 
 /// The objects of a layer that place one of these files.
@@ -586,13 +655,85 @@ struct Line<'a> {
     listed: &'a mut Vec<usize>,
 }
 
+/// What the start of a push has made, for later.
+struct Started {
+    event: [Row; 2],
+    /// Each text's number, and that of its sector.
+    texts: Vec<(usize, usize)>,
+}
+
 impl Line<'_> {
-    /// In the order of `Front::sources`.
-    fn place(&mut self, bases: &[usize], rules: usize, interface: usize, settings: &[Vec<u8>]) -> Result<()> {
+    /// An object at a place that is set elsewhere, or nowhere.
+    fn plain(&mut self, like: &Like) -> Result<usize> {
+        let number = self.take();
+        let sort = crate::bytes::u32_le(like.file.read(like.file.at(like.object)? + NUMBER_AT, 4)?, 0)? & SORT;
+        self.file.put(number, NUMBER_AT, &(sort | (FRONT_NUMBERS + self.listed.len() as u32)).to_le_bytes());
+        self.listed.push(number);
+        Ok(number)
+    }
+
+    /// The bases, vehicle limits and names of a push, which are
+    /// the first in `Front::sources`.
+    fn start_push(&mut self, push: &Push, bases: &[Base], rules: usize, settings_at: usize, of_bases: &[Vec<(usize, Vec<u8>)>; 2], numbers: &mut BTreeMap<u32, u32>) -> Result<Started> {
+        for number in 0..bases.len() {
+            let side = number % 2;
+            let base = self.plain(&push.bases[side])?;
+            self.wires.extend(of_bases[side].iter().map(|(from, wire)| wire_row(*from, base, wire.clone())));
+        }
+        let mut event = Vec::new();
+        for side in 0..2 {
+            let limits = self.plain(&push.limits)?;
+            for class in &push::CLASSES {
+                for sector in 0..push::SECTORS {
+                    // none is fought for behind the last one
+                    let many = bases.get(2 * sector + side).map_or(0, |base| class.many(side, &base.limits));
+                    numbers.insert(NUMBERS + many, many);
+                    self.wires.push(wire_row(settings_at, limits, wire(push::WIRE, class.input(sector), NUMBERS + many)));
+                }
+                self.wires.push(wire_row(limits, rules, wire(push::WIRE, class.rules[side], class.out)));
+            }
+            let [from, to] = push::NEXT_SECTOR;
+            event.push(wire_row(rules, limits, wire(push::EVENT, to, from)));
+        }
+        let mut texts = Vec::new();
+        for (sector, name) in push.names.iter().enumerate() {
+            let Some(name) = name else { continue };
+            let text = self.plain(&push.text)?;
+            self.file.link(text, WORDS_AT, Link::Text(name.clone()));
+            texts.push((text, sector));
+        }
+        let event = <[Row; 2]>::try_from(event).map_err(|_| Error::new("a push has two sides"))?;
+        Ok(Started { event, texts })
+    }
+
+    /// Have the sectors of a push follow each other. `sectors`
+    /// is each one's number, and that of its zone.
+    fn join(&mut self, sectors: &[(usize, usize)], bases: &[usize], settings_at: usize, texts: &[(usize, usize)]) {
+        for (pair, (sector, _)) in bases.chunks(2).zip(sectors) {
+            for (base, on) in pair.iter().zip(push::TURNS_ON) {
+                self.wires.push(wire_row(*sector, *base, wire(push::WIRE, push::IS_ON, on)));
+            }
+            self.wires.push(wire_row(settings_at, *sector, wire(push::SERVER_WIRE, push::TICKETS, NUMBERS + push::TICKETS_GAINED)));
+        }
+        for (one, next) in sectors.iter().zip(sectors.iter().skip(1)) {
+            self.wires.push(wire_row(one.0, next.0, wire(push::WIRE, push::BEFORE, push::SECTOR_TAKEN)));
+            self.links.push(linked_row(one.0, next.1, &push::TO_NEXT_ZONE));
+        }
+        for (text, sector) in texts {
+            self.wires.push(wire_row(*text, sectors[*sector].0, wire(push::SERVER_WIRE, push::SECTOR_NAME, push::TEXT_OUT)));
+        }
+    }
+
+    /// The rest, in the order of `Front::sources`. Returns the
+    /// number of each sector and its zone. `settings` is what
+    /// flags are told, and by which object.
+    fn place(&mut self, bases: &[usize], rules: usize, settings: &[(usize, Vec<u8>)]) -> Result<Vec<(usize, usize)>> {
         let front = self.front;
+        let mut out = Vec::new();
         for (place, sector) in front.sectors.iter().enumerate() {
             let number = self.object(front.sector, sector.at)?;
             let zone = self.shape(&sector.zone)?;
+            out.push((number, zone));
             self.links.push(linked_row(number, zone, &front::SECTOR_TO_ZONE));
             self.wires.push(wire_row(number, rules, front::sector_wire(place)));
             for (place, flag) in sector.flags.iter().enumerate() {
@@ -600,7 +741,7 @@ impl Line<'_> {
                 let area = self.shape(&flag.place)?;
                 self.links.push(linked_row(pole, area, &front::TO_PLACE));
                 self.wires.push(wire_row(pole, number, front::flag_wire(place)));
-                self.wires.extend(settings.iter().map(|setting| wire_row(interface, pole, setting.clone())));
+                self.wires.extend(settings.iter().map(|(from, setting)| wire_row(*from, pole, setting.clone())));
                 for at in &flag.spawns {
                     let spawn = self.take();
                     put_spawn(self.file, spawn, *at + Vec3::Y * ABOVE);
@@ -608,12 +749,15 @@ impl Line<'_> {
                 }
             }
         }
-        for (&base, zone) in bases.iter().zip(&front.base_zones) {
+        let to_rules = push::RULES_TO_ZONES.map(|kind| (rules, kind));
+        let to_bases: Vec<_> = bases.iter().map(|&base| (base, front::BASE_TO_ZONE)).collect();
+        let owners = if front.push.is_some() { &to_rules[..] } else { &to_bases };
+        for ((owner, kind), zone) in owners.iter().zip(&front.base_zones) {
             let Some(zone) = zone else { continue };
             let zone = self.shape(zone)?;
-            self.links.push(linked_row(base, zone, &front::BASE_TO_ZONE));
+            self.links.push(linked_row(*owner, zone, kind));
         }
-        Ok(())
+        Ok(out)
     }
 
     fn take(&mut self) -> usize {

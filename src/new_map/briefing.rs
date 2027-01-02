@@ -6,7 +6,7 @@
 //! is the stock one to it, whose lines are other ones here.
 use std::path::Path;
 
-use super::plan::{Briefing, Faction};
+use super::plan::{Briefing, Faction, Mode};
 use super::teams::{faction_number, RU, US};
 use super::{id_of, inside, is_a, Files, POINTER_SIZE};
 use crate::archive::Guid;
@@ -88,11 +88,12 @@ pub fn add_voice(file: &mut Draft, faction: &str, side: usize) -> Result<bool> {
 
 /// A line that a side's commander has for the stock map. They
 /// are heard in order, from 1 on.
-fn stock_line(side: &str, number: usize) -> String {
-    format!("common/sound/vo/en/conquest/{side}/commander/bf01_vo_en_conquest_{side}_commander_{FOR_LEVEL}gamemodeconquest-sequence{number:02}_wave_01")
+fn stock_line(mode: &str, side: &str, number: usize) -> String {
+    format!("common/sound/vo/en/{mode}/{side}/commander/bf01_vo_en_{mode}_{side}_commander_{FOR_LEVEL}gamemode{mode}-sequence{number:02}_wave_01")
 }
 
-pub(super) fn make(files: &Files, factions: &[Faction], folder: &Path) -> Result<Spoken> {
+pub(super) fn make(files: &Files, factions: &[Faction], mode: Mode, folder: &Path) -> Result<Spoken> {
+    let mode = if mode.is_breakthrough() { "breakthrough" } else { "conquest" };
     let mut out = Spoken::default();
     let mut sides = files.open(SOUND_SIDES)?;
     for (faction, stock) in factions.iter().zip([US, RU]) {
@@ -118,8 +119,11 @@ pub(super) fn make(files: &Files, factions: &[Faction], folder: &Path) -> Result
     one_answer(&mut levels)?;
     out.changed.push((LEVELS.to_owned(), kinds::EBX, levels.to_bytes()));
     for ((side, name), faction) in LINES.iter().zip(factions) {
-        let bank = format!("common/sound/vo/wavebanks/gamemodes/bf01_vo_wavebanks_gamemodes_conquest-{side}_bank_01");
-        let own: Vec<String> = (1..=faction.briefing.len()).map(|number| stock_line(side, number)).collect();
+        let bank = format!("common/sound/vo/wavebanks/gamemodes/bf01_vo_wavebanks_gamemodes_{mode}-{side}_bank_01");
+        let own: Vec<String> = (1..=faction.briefing.len()).map(|number| stock_line(mode, side, number)).collect();
+        if let Some(line) = own.iter().find(|line| files.store.find(line, kinds::EBX).is_none()) {
+            return Err(Error::new(format!("the briefing of {} has too many parts, as the game has no {line}", faction.id)));
+        }
         let mut lines = files.open(&bank)?;
         let field = lines.at(0)? + LINES_AT;
         let (_, size) = list_at(&lines, lines.list(field)?.0)?.ok_or_else(|| Error::new("the commanders have no lines"))?;
@@ -130,7 +134,7 @@ pub(super) fn make(files: &Files, factions: &[Faction], folder: &Path) -> Result
         })?;
         out.changed.push((bank, kinds::EBX, lines.to_bytes()));
         for (number, (path, part)) in own.iter().zip(&faction.briefing).enumerate() {
-            line(files, path, (name, number + 1), part, folder, &mut out).map_err(|e| Error::new(format!("{}: {e}", part.sound)))?;
+            line(files, path, (&mode.to_uppercase(), name, number + 1), part, folder, &mut out).map_err(|e| Error::new(format!("{}: {e}", part.sound)))?;
         }
     }
     Ok(out)
@@ -150,7 +154,7 @@ fn one_answer(levels: &mut Draft) -> Result<()> {
 }
 
 /// Put a recording in the place of a line, for all languages.
-fn line(files: &Files, path: &str, (side, number): (&str, usize), briefing: &Briefing, folder: &Path, out: &mut Spoken) -> Result<()> {
+fn line(files: &Files, path: &str, (mode, side, number): (&str, &str, usize), briefing: &Briefing, folder: &Path, out: &mut Spoken) -> Result<()> {
     let recording = Recording::from_wav(&std::fs::read(inside(folder, &briefing.sound)?)?)?;
     let stream = recording.stream();
     let chunk = id_of(&format!("{path}/{}", bytes::hex(&id_of(&bytes::hex(&stream)))));
@@ -175,7 +179,7 @@ fn line(files: &Files, path: &str, (side, number): (&str, usize), briefing: &Bri
         asset.put(row + GUID_SIZE, &size)?;
     }
     describe(&mut about, &sizes, stream.len() as u32, recording.seconds())?;
-    let text = |level: &str| format!("ID_BF01_VO_EN_CONQUEST_{side}_COMMANDER_BRIEFING-{level}-GAMEMODECONQUEST-SEQUENCE{number:02}_WAVE_01");
+    let text = |level: &str| format!("ID_BF01_VO_EN_{mode}_{side}_COMMANDER_BRIEFING-{level}-GAMEMODE{mode}-SEQUENCE{number:02}_WAVE_01");
     let (old, text) = (text(ITS_LEVEL), text(OUR_LEVEL));
     if bytes::replace(&mut about, old.as_bytes(), text.as_bytes()) != 1 {
         return Err(Error::new("the game's line has another name than expected"));

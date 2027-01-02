@@ -64,6 +64,9 @@ const ART_LINE: usize = 4;
 /// those is for the server.
 const SIDES_LINE: usize = 5;
 const SIDES_WORDS: usize = 3;
+/// Behind them, when the side like the RU is team 1. The
+/// line has the teams in order; here the US's is first.
+const SWAPPED: &str = "swapped";
 const ONLY: &str = "only.files";
 const BUNDLE: &str = "bundle";
 /// An info file holds an id of this many bytes, then the meta.
@@ -240,7 +243,11 @@ fn fill(store: &Store, stacked: Stacked, live: &Path, draft: &Path, mods: &[Stri
                 let line = |number: usize| text.lines().nth(number).map(str::trim).filter(|line| !line.is_empty());
                 let mut changes = changes.remove(&name.to_lowercase()).unwrap_or_default();
                 changes.art = line(ART_LINE).map(str::to_owned);
-                changes.sides = line(SIDES_LINE).into_iter().flat_map(str::split_whitespace).take(SIDES_WORDS).map(str::to_owned).collect();
+                let words: Vec<&str> = line(SIDES_LINE).into_iter().flat_map(str::split_whitespace).collect();
+                changes.sides = words.iter().take(SIDES_WORDS).map(|word| (*word).to_owned()).collect();
+                if words.len() > SIDES_WORDS && words[SIDES_WORDS..].contains(&SWAPPED) {
+                    changes.sides[1..].reverse();
+                }
                 overlay.map(&store.archive, line(0).unwrap_or_default(), &name, changes)?;
             }
             Target::Bundle(_) | Target::Loose(_) => return Err(Error::new("only a new map can have bundles and loose chunks of its own")),

@@ -17,6 +17,7 @@ mod new_map;
 mod object;
 mod overlay;
 mod physics;
+mod push;
 mod scenery;
 mod briefing;
 mod soldiers;

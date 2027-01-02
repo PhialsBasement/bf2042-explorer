@@ -118,7 +118,9 @@ With the downloaded programs that is `bf2042-map maps/empty/map.json`, then
 from Preservation_2042 lists it in the menu from v0.3.0 on, once it is started
 again. Everyone who plays the map needs the mod.
 
-- `name` is `MP_` and five letters. `mode` is `ConquestSmall0` or `Conquest0`.
+- `name` is `MP_` and five letters. `mode` is `ConquestSmall0`, `Conquest0` or
+  `Breakthrough0`. A map has one mode; for two, make two maps with the same
+  title.
 - An object's `shape` is a `box` (width, height and depth in metres) or a
   `model`, a `.glb` file beside the plan that `height` can scale. `picture` is
   a PNG for its surface.
@@ -157,6 +159,14 @@ again. Everyone who plays the map needs the mod.
   ones (cars, hovercraft and hoverbikes together) and `air_transport`. Without
   them it is what the game gives its small maps, 2 and 1, which is very little
   on a large map.
+- In Breakthrough the second of the plan's `factions` attacks, and takes 1 to 7
+  `sectors` in order. Zones of sectors that follow each other should share a
+  border, as those of all the game's maps do. A sector can have a `name`. There
+  are two `bases` for each sector, which are in use while it is fought for: the
+  attackers' and then the defenders'. Only the first and the last base have a
+  `zone`. The `limits` of a base count for its sector, and can also have
+  `light_armor`, `heavy_armor`, `heavy_transport` (the IFVs), `air_combat`,
+  `jets` and `utility`. Without them they are about what the game's maps have.
 - `terrain` puts ground under everything, out of sight. The game needs it for
   the outlines of zones, and nothing may be below 0 then. It is written from
   nothing, with heights from the plan's own objects.

@@ -19,7 +19,8 @@ use crate::menu::text_hash;
 use crate::scenery::{resource_id, File};
 use crate::{bytes, emblem, Error, Result};
 
-const TEAMS: &str = "game/teams/teams_team1vsteam2";
+/// In the second the other side is team 1, and attacks.
+const TEAMS: [&str; 2] = ["game/teams/teams_team1vsteam2", "game/teams/teams_team1vsteam2_mirrored"];
 const TEAM: [&str; 2] = ["game/teams/bfteamdata_team1", "game/teams/bfteamdata_team2"];
 /// Tells the match whether it is one of 2042 or of Portal,
 /// by whether both teams are the US and RU.
@@ -145,7 +146,9 @@ fn object_id(path: &str, object: usize) -> Guid {
 pub fn add_to_menu(file: &mut Draft, folder: &str, faction: &str) -> Result<bool> {
     let path = emblem_path(folder, faction);
     let id = |part: &str| id_of(&format!("{path}/menu {part}"));
-    if file.number_of(&id("row")).is_some() {
+    // another map may have brought it already
+    let number = faction_number(faction).to_le_bytes();
+    if (0..file.len()).any(|object| is_a(file, object, MENU_ROW) && file.at(object).and_then(|at| file.read(at + MENU_FACTION_AT, 4)).is_ok_and(|known| known == number)) {
         return Ok(false);
     }
     let lost = || Error::new("the menu's list of factions is not as expected");
@@ -371,7 +374,8 @@ pub(super) fn make(files: &Files, plan: &Plan, folder: &Path, path: &str, has: &
     }
 
     let name = format!("{path}/teams");
-    let (mut teams, mut moved) = copy_of(files, TEAMS, &name)?;
+    let is_swapped = plan.mode.is_breakthrough();
+    let (mut teams, mut moved) = copy_of(files, TEAMS[usize::from(is_swapped)], &name)?;
     let placed: Vec<usize> = (0..teams.len()).filter(|&object| is_a(&teams, object, PLACED_TEAM)).collect();
     if placed.len() != ours.len() {
         return Err(Error::new(format!("the game places {} teams", placed.len())));
@@ -403,14 +407,14 @@ pub(super) fn make(files: &Files, plan: &Plan, folder: &Path, path: &str, has: &
     let soldiers: Vec<Soldier> = soldiers;
     let (soldiers, mut changed) = match (kits, <[Soldier; 2]>::try_from(soldiers)) {
         (Some(kits), Ok(both)) => {
-            let outfits = soldiers::outfits(files, &kits, PLAYER_KITS_AT, &both, &plan.name.to_lowercase())?;
+            let outfits = soldiers::outfits(files, &kits, PLAYER_KITS_AT, &both, is_swapped, &plan.name.to_lowercase())?;
             (Vec::from(both), outfits)
         }
         (None, _) => (Vec::new(), Vec::new()),
         _ => return Err(Error::new("either both factions have soldiers of their own, or none")),
     };
     changed.extend(vehicles(files, factions, has)?);
-    let spoken = briefing::make(files, factions, folder)?;
+    let spoken = briefing::make(files, factions, plan.mode, folder)?;
     texts.extend(spoken.texts.iter().cloned());
     let in_level_files = [vec![File::Ebx(name, setup.to_bytes())], bot_kits].into_iter().flatten().collect();
     moved.extend(setup_moved);

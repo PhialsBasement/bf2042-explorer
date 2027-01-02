@@ -628,8 +628,12 @@ fn marks(files: &Files) -> Result<[Id; 2]> {
 /// all else stay as they are. Returns paths and files.
 ///
 /// `kits` is the team's file, and `map` the map's final name.
-pub fn outfits(files: &Files, kits: &Draft, kits_at: usize, soldiers: &[Soldier; 2], map: &str) -> Result<Vec<(String, Vec<u8>)>> {
-    let marks = marks(files)?;
+/// `is_swapped` when the second soldier is that of team 1.
+pub fn outfits(files: &Files, kits: &Draft, kits_at: usize, soldiers: &[Soldier; 2], is_swapped: bool, map: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut marks = marks(files)?;
+    if is_swapped {
+        marks.reverse();
+    }
     let (start, count) = kits.list(kits.at(0)? + kits_at)?;
     let specialists = (0..count).map(|row| {
         let follow = |file: &Draft, at: usize| -> Result<String> {

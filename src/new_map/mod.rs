@@ -23,6 +23,7 @@ mod sky;
 mod soldiers;
 mod stands;
 pub mod names;
+mod push;
 pub(crate) mod teams;
 mod terrain;
 mod vehicles;
@@ -51,10 +52,6 @@ pub use teams::{add_to_menu, faction_number};
 /// name of the same length.
 const LIKE: &str = "mp_ridge";
 const FOLDER: &str = "season01/game/levels/mp_ridge";
-const RULES: &str = "gamemodes/conquest/level/gm_conquest";
-/// The playlists that a map is offered in, by their modes. Its rules are in
-/// the level itself, so they are the same in all of these.
-const LISTED_IN: &str = "ConquestSmall0 Conquest0";
 const POINTER_SIZE: usize = 8;
 /// How many soldiers can appear around a flag at once.
 const SPAWNS_AT_FLAG: usize = 24;
@@ -66,7 +63,18 @@ impl Mode {
         match self {
             Mode::ConquestSmall0 => "conquestsmall0",
             Mode::Conquest0 => "conquest0",
+            Mode::Breakthrough0 => "breakthrough0",
         }
+    }
+
+    fn rules(self) -> &'static str {
+        if self.is_breakthrough() { "gamemodes/breakthrough/level/gm_breakthrough" } else { "gamemodes/conquest/level/gm_conquest" }
+    }
+
+    /// The playlists that offer the map, by their modes. Its
+    /// rules are in the level, so all of these have the same.
+    fn listed_in(self) -> &'static str {
+        if self.is_breakthrough() { "Breakthrough0" } else { "ConquestSmall0 Conquest0" }
     }
 }
 
@@ -182,14 +190,16 @@ pub fn make(store: &Store, plan: &Plan, folder: &Path, output: &Writer) -> Resul
     let floors: Vec<Face> = solid.iter().copied().chain(tops).collect();
     let spots = vehicles::spots(&plan.bases, &floors, plan.sea.as_ref())?;
     let front = (!plan.sectors.is_empty()).then(|| {
-        front::make(&files, plan, &|flag| stands::around(&floors, flag, SPAWNS_AT_FLAG))
+        front::make(&files, plan, &own_path("limits"), &|flag| stands::around(&floors, flag, SPAWNS_AT_FLAG))
     }).transpose()?;
     let terrain = plan.terrain.then(|| {
         let bottoms = objects.iter().flat_map(|(object, places)| places.iter().flat_map(|place| level_face(object.bounds(), place, false)));
         let faces: Vec<Face> = solid.iter().copied().chain(bottoms).collect();
         terrain::make(&own_path("terrain"), &Depths::under(&faces, plan.sea.as_ref().map(|sea| sea.level)))
     }).transpose()?;
-    let has = crate::common::collect_one(store, LIKE, RULES)?.files.into_keys().map(|(_, name)| name).collect();
+    let push = front.as_ref().and_then(|front| front.push.as_ref());
+    let rules = plan.mode.rules();
+    let has = crate::common::collect_one(store, LIKE, rules)?.files.into_keys().map(|(_, name)| name).collect();
     let teams = teams::make(&files, plan, folder, &own_path("teams"), &has)?;
     let team_files = || teams.iter().flat_map(|teams| teams.files.iter().chain(&teams.emblems).chain(&teams.level_files).chain(teams.soldiers.iter().flat_map(|soldier| soldier.files())));
     let mut own = level::write(&files, plan, reach, scenery.file(), sky.ids, terrain.as_ref().map(|terrain| &terrain.entity), minimap.as_ref(), front.as_ref(), &spots, teams.as_ref())?;
@@ -197,7 +207,8 @@ pub fn make(store: &Store, plan: &Plan, folder: &Path, output: &Writer) -> Resul
         own.set_paths(paths.ids, &paths.layers)?;
     }
     let new_files = objects.iter().flat_map(|(object, _)| object.data()).chain(sky.files.iter().filter_map(File::data)).chain(city.data()).chain(team_files().filter_map(File::data));
-    let (mut wanted, left_out) = carry::wanted(&files, plan.mode, own.files().chain(new_files), RULES)?;
+    let new_files = new_files.chain(push.iter().flat_map(|push| &push.files).filter_map(File::data));
+    let (mut wanted, left_out) = carry::wanted(&files, plan.mode, own.files().chain(new_files), rules)?;
     if objects.is_empty() {
         wanted.files.retain(|(_, name)| *name != format!("{bundle}{}", carry::COLLISION));
     }
@@ -205,13 +216,14 @@ pub fn make(store: &Store, plan: &Plan, folder: &Path, output: &Writer) -> Resul
     let lists = carry::lists(&files, plan.mode, &own, &left_out)?;
 
     sky.files.iter().try_for_each(|file| file.save(output, &bundle))?;
+    let mode = format!("{FOLDER}/{}", plan.mode.file());
+    push.iter().flat_map(|push| &push.files).try_for_each(|file| file.save(output, &mode))?;
     if let Some(teams) = &teams {
         teams.level_files.iter().try_for_each(|file| file.save(output, &bundle))?;
         teams.soldiers.iter().try_for_each(|soldier| soldier.save(output))?;
         teams.changed.iter().try_for_each(|(path, data)| output.file(path, kinds::EBX, data))?;
         teams.spoken.changed.iter().try_for_each(|(path, kind, data)| output.file(path, kind, data))?;
         teams.spoken.chunks.iter().try_for_each(|(chunk, data)| output.loose_chunk(chunk, data))?;
-        let mode = format!("{FOLDER}/{}", plan.mode.file());
         teams.files.iter().chain(&teams.emblems).try_for_each(|file| file.save(output, &mode))?;
         teams.emblems.iter().try_for_each(|file| file.save(output, crate::menu::MENU_BUNDLE))?;
     }
@@ -247,10 +259,15 @@ pub fn make(store: &Store, plan: &Plan, folder: &Path, output: &Writer) -> Resul
     let place = plan.menu.as_ref().map_or("\n\n".to_owned(), |menu| format!("{}\n{art}\n", menu.place.trim()));
     let sides = plan.factions.as_ref().map_or(String::new(), |[one, other]| {
         let soldiers = if one.soldier.is_some() { " soldiers" } else { "" };
-        format!("{} {} {}{soldiers}", own_path("teams"), one.id, other.id)
+        // in the order of the teams, of which the first attacks
+        let [first, second, swapped] = if plan.mode.is_breakthrough() { [&other.id, &one.id, " swapped"] } else { [&one.id, &other.id, ""] };
+        format!("{} {first} {second}{soldiers}{swapped}", own_path("teams"))
     });
-    let texts: String =teams.iter().flat_map(|teams| &teams.texts).map(|(id, words)| format!("{id} {words}\n")).collect();
-    output.map(&format!("{LIKE}\n{}\n{LISTED_IN}\n{place}{sides}\n{texts}", plan.title.trim()))?;
+    let mut texts: String = teams.iter().flat_map(|teams| &teams.texts).map(|(id, words)| format!("{id} {words}\n")).collect();
+    for (name, id) in plan.sectors.iter().filter_map(|sector| sector.name.as_ref()).zip(push.iter().flat_map(|push| push.names.iter().flatten())) {
+        texts.push_str(&format!("{id} {}\n", name.trim()));
+    }
+    output.map(&format!("{LIKE}\n{}\n{}\n{place}{sides}\n{texts}", plan.title.trim(), plan.mode.listed_in()))?;
     Ok(Summary {
         files: wanted.files.len(),
         objects: objects.len() + city.objects,
