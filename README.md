@@ -15,6 +15,15 @@ Download it for Windows or Linux from the
     cargo run --release
     cargo run --release -- charlie_body_01      # open with a search
 
+| Program | Does |
+| --- | --- |
+| `bf2042-explorer` | the window: searches, shows and exports the game's files |
+| `bf2042-overlays` | [installs your mods](#mods) |
+| `bf2042-map` | [makes a new map](#making-a-map) from a plan, with paths for bots |
+| `bf2042-scripting` | [lets match scripts run](#match-scripts-on-the-games-own-maps) in modes of the game's own maps |
+
+Making maps and the scripting mod has only been tried on Linux so far.
+
 The first start indexes the whole game (about 30 seconds). After that it opens
 at once, and indexes again only when the game changes.
 
@@ -107,8 +116,14 @@ cargo run --release --bin bf2042-scripting -- mp_orbital conquest0 conquestsmall
 cargo run --release --bin bf2042-overlays
 ```
 
-The server and everyone who plays need the mod. A map of your own does without
-it: set `scripts` in its plan.
+With the downloaded programs that is `bf2042-scripting mp_orbital conquest0`,
+then `bf2042-overlays`. The server and everyone who plays need the mod. A map of
+your own does without it: set `scripts` in its plan.
+
+It can be made for Conquest, Breakthrough and Rush on the game's maps, but has
+only been played in Conquest on Orbital. [How to write a
+script](https://github.com/PhialsBasement/Preservation_2042/blob/main/scripting/README.md)
+is in Preservation_2042.
 
 ## Making a map
 
@@ -183,6 +198,8 @@ again. Everyone who plays the map needs the mod.
   `zone`. The `limits` of a base count for its sector, and can also have
   `light_armor`, `heavy_armor`, `heavy_transport` (the IFVs), `air_combat`,
   `jets` and `utility`. Without them they are about what the game's maps have.
+- `areas` are the parts of a large map that a program converts. The game loads
+  each by itself. [`examples/city`](examples/city) makes them.
 - `terrain` puts ground under everything, out of sight. The game needs it for
   the outlines of zones, and nothing may be below 0 then. It is written from
   nothing, with heights from the plan's own objects.
